@@ -1,0 +1,16 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+dist/
+build/
+*.spec
+data/
+*.db
+*.db-journal
+pairing_token.txt
+.env
+.DS_Store
+Thumbs.db

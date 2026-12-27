@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WebAspi</title>
+  <link rel="icon" type="image/png" href="/static/assets/logo.png" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <img src="/static/assets/logo.png" class="brand-logo-img" alt="WebAspi" />
+        <div class="brand-text">
+          <img src="/static/assets/title.png" class="brand-title-img" alt="Web-Aspi" />
+          <div class="brand-sub">Sélecteur vidéo visuel</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="picker">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/><path d="m10 9 5 2.5L10 14z"/></svg>
+          </span>
+          <span>Sélecteur visuel</span>
+        </button>
+
+        <button class="nav-btn" data-tab="queue">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+          </span>
+          <span>File d'attente</span>
+          <span class="badge hidden" id="badge-queue">0</span>
+        </button>
+
+        <button class="nav-btn" data-tab="history">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>
+          </span>
+          <span>Historique</span>
+          <span class="badge badge-danger hidden" id="badge-history-err">0</span>
+        </button>
+
+        <button class="nav-btn" data-tab="extension">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.7-3.7a6 6 0 0 1-7.9 7.9l-6.9 6.9a2.1 2.1 0 0 1-3-3l6.9-6.9a6 6 0 0 1 7.9-7.9z"/></svg>
+          </span>
+          <span>Extension</span>
+        </button>
+
+        <button class="nav-btn" data-tab="settings">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </span>
+          <span>Paramètres</span>
+        </button>
+      </nav>
+
+      <div class="privacy-box">
+        <button class="discreet-toggle" id="btn-discreet">
+          <span class="discreet-dot"></span>
+          <span id="discreet-label">Mode discret : OFF</span>
+        </button>
+        <button class="btn btn-danger-ghost btn-sm full-width" id="btn-purge-all">
+          Tout effacer (RAM + Base)
+        </button>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="status-pill" id="ext-status">
+          <span class="dot warn"></span>
+          <span>Extension déconnectée</span>
+        </div>
+        <div class="status-pill" id="ffmpeg-status">
+          <span class="dot warn"></span>
+          <span>FFmpeg…</span>
+        </div>
+        <button class="btn btn-ghost btn-sm full-width" id="btn-open-downloads">
+          Ouvrir le dossier
+        </button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div class="discreet-banner hidden" id="discreet-banner">
+        Mode discret actif — aucun historique ni miniature ne sont écrits sur le disque.
+      </div>
+
+      <!-- SELECTEUR VISUEL -->
+      <section class="tab-panel active" id="tab-picker">
+        <header class="picker-toolbar">
+          <div class="toolbar-row">
+            <select id="tab-select" title="Choisir un onglet du navigateur">
+              <option value="">Sélectionne un onglet…</option>
+            </select>
+            <button class="btn btn-primary" id="btn-refresh-capture">Rafraîchir l'aperçu</button>
+            <div class="scroll-group" role="group" aria-label="Faire défiler la page dans le navigateur">
+              <button type="button" class="btn btn-ghost btn-sm btn-scroll" id="btn-scroll-top" title="Remonter tout en haut de la page">⤒</button>
+              <button type="button" class="btn btn-ghost btn-sm btn-scroll" id="btn-scroll-up" title="Faire défiler vers le haut">▲</button>
+              <button type="button" class="btn btn-ghost btn-sm btn-scroll" id="btn-scroll-down" title="Faire défiler vers le bas">▼</button>
+            </div>
+            <button class="btn btn-ghost" id="btn-multiselect-toggle">Sélection multiple</button>
+            <button class="btn btn-ghost" id="btn-toggle-manual-url">URL manuelle</button>
+          </div>
+
+          <form id="manual-url-form" class="manual-url-bar hidden">
+            <input type="url" id="manual-url-input" placeholder="https://youtube.com/..., https://instagram.com/reel/..., https://facebook.com/reel/..., https://xhamster.com/..." />
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-paste-url">Coller</button>
+            <button type="submit" class="btn btn-primary btn-sm" id="btn-analyze-url">Analyser</button>
+          </form>
+
+          <div class="picker-meta" id="picker-meta">
+            <span>Pointe une vidéo surlignée ou clique n'importe où sur l'image pour inspecter la page.</span>
+          </div>
+        </header>
+
+        <div class="viewport-card" id="viewport-card">
+          <div class="viewport-empty" id="viewport-empty">
+            <div class="empty-title">Aucun aperçu chargé</div>
+            <p>Connecte l'extension Chrome/Edge dans l'onglet <strong>Extension</strong>, puis clique sur <strong>Rafraîchir l'aperçu</strong> (ou reviens simplement sur WebAspi après avoir ouvert YouTube / xHamster).</p>
+            <div class="empty-actions">
+              <button class="btn btn-primary" id="btn-empty-capture">Capturer l'onglet actif</button>
+              <button class="btn btn-ghost" id="btn-empty-ext">Configurer l'extension</button>
+            </div>
+          </div>
+
+          <div class="viewport-stage hidden" id="viewport-stage">
+            <img id="viewport-img" alt="Aperçu du navigateur" draggable="false" />
+            <div class="zones-layer" id="zones-layer"></div>
+            <div class="click-ripple hidden" id="click-ripple"></div>
+          </div>
+        </div>
+
+        <div class="batch-bar hidden" id="batch-bar">
+          <span id="batch-count">0 vidéo(s) sélectionnée(s)</span>
+          <div class="batch-actions">
+            <button class="btn btn-ghost btn-sm" id="btn-batch-clear">Vider</button>
+            <button class="btn btn-primary btn-sm" id="btn-batch-open">Choisir le format & télécharger</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- FILE D'ATTENTE -->
+      <section class="tab-panel" id="tab-queue">
+        <header class="page-header">
+          <div>
+            <h1>File d'attente</h1>
+            <p class="subtitle">Téléchargements en cours et en attente en temps réel.</p>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="btn-queue-folder">Ouvrir le dossier</button>
+        </header>
+        <div id="queue-list" class="list-stack"></div>
+      </section>
+
+      <!-- HISTORIQUE -->
+      <section class="tab-panel" id="tab-history">
+        <header class="page-header">
+          <div>
+            <h1>Historique</h1>
+            <p class="subtitle">Téléchargements terminés, annulés ou en erreur.</p>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="btn-clear-history">Effacer les terminés</button>
+        </header>
+        <div id="history-list" class="list-stack"></div>
+      </section>
+
+      <!-- EXTENSION & APPAIRAGE -->
+      <section class="tab-panel" id="tab-extension">
+        <header class="page-header">
+          <div>
+            <h1>Extension Chrome / Edge</h1>
+            <p class="subtitle">Protégée par jeton d'appairage secret — aucun site web ne peut appeler WebAspi sans ce jeton.</p>
+          </div>
+          <button class="btn btn-primary btn-sm" id="btn-open-ext-folder">Ouvrir le dossier extension</button>
+        </header>
+
+        <div class="card stack-gap">
+          <div class="field">
+            <label>Profils navigateurs connectés en direct</label>
+            <div id="connected-profiles-list" class="list-stack">
+              <div class="hint-inline">Aucun profil connecté pour le moment.</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card stack-gap">
+          <div class="field">
+            <label>Jeton d'appairage secret</label>
+            <div class="inline-row">
+              <input type="text" id="pairing-token-input" readonly />
+              <button class="btn btn-primary btn-sm" id="btn-copy-token">Copier</button>
+              <button class="btn btn-ghost btn-sm" id="btn-rotate-token">Régénérer</button>
+            </div>
+            <div class="hint-inline">Colle ce jeton dans la popup de l'extension WebAspi dans Chrome ou Edge.</div>
+          </div>
+        </div>
+
+        <div class="card steps-card">
+          <h3>Installation en 3 étapes</h3>
+          <ol class="steps-list">
+            <li>Ouvre <code>chrome://extensions</code> (Chrome) ou <code>edge://extensions</code> (Edge).</li>
+            <li>Active le <strong>Mode développeur</strong> en haut à droite.</li>
+            <li>Clique sur <strong>Charger l'extension non empaquetée</strong> et sélectionne :
+              <div class="code-box" id="ext-path-box">…</div>
+            </li>
+          </ol>
+          <p class="hint">
+            Les captures d'écran et les cookies d'onglet restent <strong>strictement en mémoire vive (RAM)</strong> et ne sont jamais écrits sur le disque.
+          </p>
+        </div>
+      </section>
+
+      <!-- PARAMETRES -->
+      <section class="tab-panel" id="tab-settings">
+        <header class="page-header">
+          <div>
+            <h1>Paramètres</h1>
+            <p class="subtitle">Dossier de sortie, comportement système, confidentialité et maintenance de yt-dlp.</p>
+          </div>
+        </header>
+
+        <div class="card stack-gap">
+          <div class="field">
+            <label for="setting-download-dir">Dossier de téléchargement</label>
+            <div class="inline-row">
+              <input type="text" id="setting-download-dir" />
+              <button type="button" class="btn btn-ghost" id="btn-browse-dir">Parcourir…</button>
+            </div>
+          </div>
+
+          <div class="grid-3">
+            <div class="field">
+              <label for="setting-default-format">Format par défaut</label>
+              <select id="setting-default-format">
+                <option value="mp4">MP4 (vidéo)</option>
+                <option value="mkv">MKV (vidéo)</option>
+                <option value="m4a">M4A (audio)</option>
+                <option value="mp3">MP3 (audio)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="setting-default-quality">Qualité par défaut</label>
+              <select id="setting-default-quality">
+                <option value="best">Meilleure disponible</option>
+                <option value="2160">2160p (4K)</option>
+                <option value="1440">1440p (2K)</option>
+                <option value="1080">1080p (Full HD)</option>
+                <option value="720">720p (HD)</option>
+                <option value="480">480p</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="setting-max-concurrent">Simultanés</label>
+              <select id="setting-max-concurrent">
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
+                <option value="5">5</option>
+                <option value="6">6</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="setting-rate-limit">Limite de bande passante (Mo/s, 0 = illimitée)</label>
+              <input type="number" id="setting-rate-limit" min="0" max="500" step="0.5" value="0" />
+            </div>
+            <div class="field" style="justify-content:flex-end;">
+              <span class="hint-inline">Ex. <code>2.5</code> pour limiter à ~2,5 Mo/s et garder ta connexion fluide.</span>
+            </div>
+          </div>
+
+          <div class="switches-grid">
+            <label class="switch-row">
+              <input type="checkbox" id="setting-organize-site" />
+              <span>Classer automatiquement par site (YouTube/, xHamster/…)</span>
+            </label>
+            <label class="switch-row">
+              <input type="checkbox" id="setting-auto-capture" />
+              <span>Rafraîchir l'aperçu automatiquement au retour sur WebAspi</span>
+            </label>
+            <label class="switch-row">
+              <input type="checkbox" id="setting-close-tray" />
+              <span>Réduire dans la zone de notification (System Tray) à la fermeture</span>
+            </label>
+          </div>
+
+          <div class="field-actions">
+            <button type="button" class="btn btn-primary" id="btn-save-settings">Enregistrer</button>
+          </div>
+        </div>
+
+        <div class="card stack-gap" id="presets-card">
+          <div class="page-header" style="align-items:center;">
+            <div>
+              <h3>Préréglages (Presets)</h3>
+              <p class="subtitle">Le préréglage <strong>★ Par défaut</strong> est appliqué dans la modale et exécuté au clic droit dans Chrome.</p>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-preset-new">+ Nouveau préréglage</button>
+          </div>
+
+          <form id="preset-form" class="preset-form hidden">
+            <input type="hidden" id="preset-edit-id" value="" />
+            <div class="field">
+              <label for="preset-name">Nom du préréglage</label>
+              <input type="text" id="preset-name" placeholder="Ex. Podcast MP3 192k + Pochette" maxlength="80" required />
+            </div>
+            <div class="grid-3">
+              <div class="field">
+                <label for="preset-format">Format</label>
+                <select id="preset-format">
+                  <option value="mp4">MP4 (vidéo)</option>
+                  <option value="mkv">MKV (vidéo)</option>
+                  <option value="m4a">M4A (audio)</option>
+                  <option value="mp3">MP3 (audio)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="preset-quality">Qualité</label>
+                <select id="preset-quality"></select>
+              </div>
+              <div class="field">
+                <label for="preset-sub-mode">Sous-titres</label>
+                <select id="preset-sub-mode">
+                  <option value="none">Aucun</option>
+                  <option value="embed">Intégrés (FR)</option>
+                  <option value="srt">Fichier .srt (FR)</option>
+                </select>
+              </div>
+            </div>
+            <label class="switch-row">
+              <input type="checkbox" id="preset-embed-meta" />
+              <span>Intégrer la pochette d'album &amp; les métadonnées</span>
+            </label>
+            <div class="field-actions" style="gap:8px;">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-preset-cancel">Annuler</button>
+              <button type="submit" class="btn btn-primary btn-sm" id="btn-preset-save">Enregistrer le préréglage</button>
+            </div>
+          </form>
+
+          <div id="presets-list" class="presets-list"></div>
+        </div>
+
+        <div class="card ytdlp-card">
+          <div>
+            <h3>Moteur yt-dlp</h3>
+            <p class="subtitle">Version installée : <strong id="ytdlp-version">…</strong></p>
+            <p class="hint-inline" id="ytdlp-status-msg"></p>
+          </div>
+          <div class="inline-row">
+            <button class="btn btn-ghost btn-sm" id="btn-ytdlp-check">Vérifier</button>
+            <button class="btn btn-primary btn-sm" id="btn-ytdlp-update">Mettre à jour yt-dlp</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODALE QUALITES / PLAYLIST / MULTI-SELECTION -->
+  <div class="modal-backdrop hidden" id="resolve-modal">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="modal-title">Formats disponibles</h2>
+        <button class="btn btn-ghost btn-sm" id="btn-modal-close">✕</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- MODALE SELECTEUR DE DOSSIER SOMBRE -->
+  <div class="modal-backdrop hidden" id="folder-modal">
+    <div class="modal folder-modal">
+      <div class="modal-header">
+        <h2>Choisir le dossier de sauvegarde</h2>
+        <button class="btn btn-ghost btn-sm" id="btn-folder-close">✕</button>
+      </div>
+      <div class="folder-layout">
+        <aside class="folder-sidebar">
+          <div class="folder-sec-title">Accès rapides</div>
+          <div id="folder-places" class="folder-nav-list"></div>
+          <div class="folder-sec-title" style="margin-top:12px;">Lecteurs</div>
+          <div id="folder-drives" class="folder-nav-list"></div>
+        </aside>
+        <div class="folder-main">
+          <div class="folder-toolbar">
+            <button class="btn btn-ghost btn-sm" id="btn-folder-up" title="Dossier parent">↑ Parent</button>
+            <div class="folder-breadcrumbs" id="folder-breadcrumbs"></div>
+            <button class="btn btn-ghost btn-sm" id="btn-folder-new-toggle">+ Nouveau dossier</button>
+          </div>
+          <div class="folder-new-row hidden" id="folder-new-row">
+            <input type="text" id="folder-new-input" placeholder="Nom du nouveau dossier…" maxlength="120" />
+            <button class="btn btn-primary btn-sm" id="btn-folder-new-create">Créer</button>
+            <button class="btn btn-ghost btn-sm" id="btn-folder-new-cancel">Annuler</button>
+          </div>
+          <div class="folder-list" id="folder-list"></div>
+        </div>
+      </div>
+      <div class="folder-footer">
+        <div class="folder-footer-info">
+          <div class="folder-selected-path" id="folder-current-path">…</div>
+          <div class="hint-inline" id="folder-free-space"></div>
+        </div>
+        <div class="inline-row">
+          <button class="btn btn-ghost btn-sm" id="btn-folder-native" title="Ouvrir le dialogue natif Windows (ex. dossier réseau UNC)">Dialogue Windows…</button>
+          <button class="btn btn-ghost btn-sm" id="btn-folder-cancel">Annuler</button>
+          <button class="btn btn-primary btn-sm" id="btn-folder-select">Choisir ce dossier</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

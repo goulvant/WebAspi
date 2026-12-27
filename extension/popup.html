@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <title>WebAspi</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="head">
+    <div class="brand">
+      <img src="icons/icon48.png" class="logo" alt="WebAspi" />
+      <div class="brand-text">
+        <img src="icons/title.png" class="title-img" alt="Web-Aspi" />
+        <div class="sub" id="conn-status">Vérification…</div>
+      </div>
+    </div>
+    <button class="btn-ghost btn-sm" id="btn-reconnect">↻</button>
+  </header>
+
+  <section class="pair-box" id="pair-box">
+    <label for="token-input">Jeton d'appairage (onglet Extension dans WebAspi)</label>
+    <div class="row">
+      <input type="password" id="token-input" placeholder="Colle le jeton secret…" />
+      <button class="btn-primary btn-sm" id="btn-pair">Connecter</button>
+    </div>
+  </section>
+
+  <section class="pair-box" id="profile-box">
+    <label for="profile-name-input">Nom de ce profil (optionnel, ex. Perso / Pro)</label>
+    <div class="row">
+      <input type="text" id="profile-name-input" maxlength="60" placeholder="Ex. Perso" />
+      <button class="btn-ghost btn-sm" id="btn-save-profile">OK</button>
+    </div>
+  </section>
+
+  <section class="action-box">
+    <button class="btn-primary full" id="btn-capture-now">
+      Afficher cet onglet dans WebAspi
+    </button>
+  </section>
+
+  <main class="streams" id="stream-list">
+    <div class="empty">Aucun flux direct intercepté sur cet onglet.</div>
+  </main>
+
+  <footer class="foot" id="foot-msg">
+    Pont local sécurisé 127.0.0.1:47891
+  </footer>
+
+  <script src="browser-polyfill.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
