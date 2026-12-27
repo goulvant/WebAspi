@@ -21,6 +21,16 @@ Logiciel Windows + extension Chrome / Edge.</p>
 - **Sélecteur de dossier** assorti au thème sombre, file d'attente, historique, notifications.
 - **Confidentialité** : captures et cookies 100 % en RAM, **Mode discret**, bouton « Tout effacer ».
 
+## Installation (Windows — recommandée)
+
+Prérequis : Windows 10/11 (aucune installation de Python, FFmpeg ou Deno nécessaire).
+
+1. Télécharge et lance **`WebAspi-Setup-1.0.0.exe`**.
+   - **Note Windows SmartScreen** : le logiciel n'ayant pas de certificat de signature payant, Windows peut afficher « Windows a protégé votre ordinateur ». Clique sur **Informations complémentaires** → **Exécuter quand même**.
+   - L'installation se fait dans ton profil utilisateur (`%LOCALAPPDATA%\Programs\WebAspi`) : **aucun droit administrateur n'est requis**.
+2. Lance **WebAspi** depuis le raccourci Bureau ou le Menu Démarrer.
+3. Installe l'extension Chrome / Edge en suivant l'étape ci-dessous (via le bouton **Ouvrir le dossier extension** dans l'onglet **Extension** de WebAspi).
+
 ## Installation (depuis les sources)
 
 Prérequis : Windows 10/11, Python 3.12.
@@ -36,7 +46,7 @@ python -m venv .venv
 ## Installer et appairer l'extension Chrome / Edge
 
 1. Ouvre `chrome://extensions` (ou `edge://extensions`) et active le **Mode développeur**.
-2. **Charger l'extension non empaquetée** → sélectionne le dossier `extension/`.
+2. **Charger l'extension non empaquetée** → sélectionne le dossier `extension/` (bouton **Ouvrir le dossier extension** dans WebAspi).
 3. Dans WebAspi → onglet **Extension** → **Copier** le jeton d'appairage.
 4. Clique sur l'icône de l'extension, colle le jeton, **Connecter** (à répéter dans chaque profil Chrome).
 

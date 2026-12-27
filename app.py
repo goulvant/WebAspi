@@ -13,9 +13,15 @@ from pathlib import Path
 
 import uvicorn
 
-from backend.config import API_BASE_URL, API_HOST, API_PORT, APP_NAME, ASSETS_DIR
+from backend.py_overrides import install_py_overrides
+
+install_py_overrides()
+
+from backend.config import API_BASE_URL, API_HOST, API_PORT, APP_NAME, ASSETS_DIR, get_data_dir
 from backend.server import create_app
 from backend.tray import TrayController
+
+WINDOWS_MUTEX_NAME = "Local\\WebAspiDesktopMutex"
 
 
 def _set_windows_app_id() -> None:
@@ -105,10 +111,32 @@ def _start_server(fastapi_app) -> uvicorn.Server:
     return server
 
 
+def _acquire_windows_mutex(name: str) -> int | None:
+    """Create a local Windows mutex so Inno Setup can detect running instances (incl. tray)."""
+    if os.name != "nt":
+        return None
+    try:
+        handle = ctypes.windll.kernel32.CreateMutexW(None, False, name)
+        return int(handle) if handle else None
+    except Exception:
+        return None
+
+
+def _release_windows_mutex(handle: int | None) -> None:
+    if os.name != "nt" or not handle:
+        return
+    try:
+        ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+    except Exception:
+        pass
+
+
 def main() -> None:
     _ensure_stdio()
     _set_windows_app_id()
+    mutex_handle = _acquire_windows_mutex(WINDOWS_MUTEX_NAME)
     if _is_port_in_use(API_HOST, API_PORT):
+        _release_windows_mutex(mutex_handle)
         _show_dialog(
             "WebAspi est déjà en cours d'exécution (vérifie l'icône dans la barre système près de l'horloge).",
             title=APP_NAME,
@@ -128,6 +156,8 @@ def main() -> None:
                 time.sleep(1)
         except KeyboardInterrupt:
             server.should_exit = True
+        finally:
+            _release_windows_mutex(mutex_handle)
         return
 
     quitting = {"value": False}
@@ -233,7 +263,13 @@ def main() -> None:
             ).start()
 
         win.events.shown += on_shown
-        webview.start(debug=False, icon=str(ico_path) if ico_path.exists() else None)
+        webview_cache_dir = get_data_dir() / "webview_cache"
+        webview_cache_dir.mkdir(parents=True, exist_ok=True)
+        webview.start(
+            debug=False,
+            icon=str(ico_path) if ico_path.exists() else None,
+            storage_path=str(webview_cache_dir),
+        )
     except Exception as exc:
         print(f"PyWebView indisponible ({exc}), ouverture dans le navigateur...")
         webbrowser.open(launch_url)
@@ -245,14 +281,23 @@ def main() -> None:
     finally:
         tray.stop()
         server.should_exit = True
+        _release_windows_mutex(mutex_handle)
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception:
+        tb = traceback.format_exc()
+        try:
+            crash_log = get_data_dir() / "crash.log"
+            crash_log.parent.mkdir(parents=True, exist_ok=True)
+            with open(crash_log, "a", encoding="utf-8") as f:
+                f.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n{tb}\n")
+        except Exception:
+            pass
         _show_dialog(
-            f"Erreur lors du démarrage de WebAspi :\n\n{traceback.format_exc()[-1200:]}",
+            f"Erreur lors du démarrage de WebAspi :\n\n{tb[-1200:]}",
             title=f"{APP_NAME} — Erreur",
             error=True,
         )

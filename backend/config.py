@@ -79,9 +79,14 @@ def find_ffmpeg_dir() -> str | None:
     """Locate a directory containing ffmpeg executable (bundled, PATH, or static_ffmpeg)."""
     exe_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
 
-    # 1. Bundled inside PyInstaller output
+    # 1. Bundled inside PyInstaller output (or %APPDATA%\WebAspi\bin fallback)
     if IS_FROZEN:
-        for candidate_dir in (BUNDLE_DIR / "ffmpeg", APP_DIR / "ffmpeg", BUNDLE_DIR):
+        for candidate_dir in (
+            BUNDLE_DIR / "ffmpeg",
+            APP_DIR / "ffmpeg",
+            BUNDLE_DIR,
+            get_data_dir() / "bin",
+        ):
             if (candidate_dir / exe_name).exists():
                 return _ensure_dir_in_path(str(candidate_dir.resolve()))
 
@@ -121,9 +126,14 @@ def find_deno_path() -> str | None:
     """Locate deno executable for yt-dlp EJS YouTube challenge solving."""
     exe_name = "deno.exe" if sys.platform == "win32" else "deno"
 
-    # 1. Bundled inside PyInstaller output
+    # 1. Bundled inside PyInstaller output (or %APPDATA%\WebAspi\bin fallback)
     if IS_FROZEN:
-        for candidate_dir in (BUNDLE_DIR / "deno", APP_DIR / "deno", BUNDLE_DIR):
+        for candidate_dir in (
+            BUNDLE_DIR / "deno",
+            APP_DIR / "deno",
+            BUNDLE_DIR,
+            get_data_dir() / "bin",
+        ):
             cand = candidate_dir / exe_name
             if cand.exists():
                 return str(cand.resolve())

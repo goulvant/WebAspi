@@ -1,0 +1,50 @@
+================================================================================
+  WebAspi v1.0.0 — Guide d'installation rapide (Windows)
+================================================================================
+
+1. Avertissement Windows SmartScreen
+------------------------------------
+Comme WebAspi est un logiciel gratuit distribué sans certificat de signature
+numérique payant, Windows peut afficher un écran bleu « Windows a protégé
+votre ordinateur » au premier lancement de WebAspi-Setup-1.0.0.exe.
+  -> Clique sur « Informations complémentaires »
+  -> Puis sur « Exécuter quand même »
+
+L'installation s'effectue dans ton dossier utilisateur local
+(%LOCALAPPDATA%\Programs\WebAspi) : aucun droit administrateur n'est requis.
+
+
+2. Installer l'extension Chrome / Edge (3 étapes)
+-------------------------------------------------
+Pour que WebAspi puisse voir l'onglet actif de ton navigateur et utiliser le
+sélecteur visuel :
+  1. Ouvre Chrome (chrome://extensions) ou Edge (edge://extensions) et active
+     le « Mode développeur » en haut à droite.
+  2. Dans WebAspi, ouvre l'onglet « Extension » et clique sur
+     « Ouvrir le dossier extension » (cela ouvre le sous-dossier extension\
+     installé avec WebAspi).
+  3. Dans Chrome / Edge, clique sur « Charger l'extension non empaquetée » et
+     sélectionne ce dossier extension\.
+
+Si tu utilises plusieurs profils Chrome/Edge, répète l'opération dans chaque
+profil.
+
+
+3. Appairer l'extension avec WebAspi
+------------------------------------
+  1. Dans WebAspi -> onglet « Extension », clique sur « Copier » pour copier
+     ton jeton d'appairage secret.
+  2. Clique sur l'icône WebAspi dans la barre d'outils de Chrome/Edge.
+  3. Colle le jeton puis clique sur « Connecter ».
+
+
+4. Utilisation, limites et mises à jour
+---------------------------------------
+- WebAspi traite uniquement les flux vidéo NON protégés par DRM. Les contenus
+  protégés (Widevine, FairPlay, PlayReady) sont signalés et jamais contournés.
+- FFmpeg, FFprobe et Deno sont déjà inclus : rien d'autre à installer.
+- Lorsque YouTube ou un autre site modifie son fonctionnement, tu peux mettre
+  à jour le moteur directement depuis WebAspi -> Paramètres ->
+  « Mettre à jour yt-dlp », puis redémarrer WebAspi.
+- Dépôt & informations : https://github.com/goulvant/WebAspi
+================================================================================
