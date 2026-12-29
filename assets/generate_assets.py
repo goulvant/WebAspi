@@ -1,7 +1,10 @@
 """Generate transparent WebAspi icons (.ico, tray PNG, UI PNG, Chrome extension icons) and neon title PNGs from masters."""
 from __future__ import annotations
 
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw
 
@@ -13,33 +16,18 @@ EXT_ICONS_DIR = ROOT / "extension" / "icons"
 
 LOGO_MASTER = SOURCE_DIR / "logo_master.jpg"
 TITLE_MASTER = SOURCE_DIR / "title_master.jpg"
+ANIM_MASTER = SOURCE_DIR / "logo_animation_master.mp4"
+SQUIRCLE_RADIUS_RATIO = 256.0 / 1224.0
 
 
-def build_logo_master(master_path: Path = LOGO_MASTER, out_size: int = 512) -> Image.Image:
-    """Crop the exact centered glass squircle from logo_master.jpg and apply a 4x supersampled transparent alpha mask."""
-    im = Image.open(master_path).convert("RGBA")
-    w, h = im.size
-    if (w, h) == (2000, 2000):
-        # Exact glass bezel bounds verified on 2000x2000 master: [388, 388, 1612, 1612] (1224x1224)
-        crop_box = (388, 388, 1612, 1612)
-        radius_ratio = 256.0 / 1224.0
-    else:
-        # Generic fallback: center 62% square crop
-        side = int(min(w, h) * 0.62)
-        x0 = (w - side) // 2
-        y0 = (h - side) // 2
-        crop_box = (x0, y0, x0 + side, y0 + side)
-        radius_ratio = 0.21
-
-    cropped = im.crop(crop_box)
-    # 4x supersampled rounded-rectangle alpha mask for crisp anti-aliased transparent corners
+def _apply_squircle_mask(cropped: Image.Image, out_size: int, radius_ratio: float = SQUIRCLE_RADIUS_RATIO) -> Image.Image:
+    """Fit a cropped square squircle into a transparent canvas with a 4x supersampled rounded-rect alpha mask."""
     ss = 4
     ms = out_size * ss
     pad = int(ms * 0.025)
     inner = ms - 2 * pad
     radius = int(inner * radius_ratio)
 
-    # Fit cropped squircle into inner canvas so small sizes have balanced breathing margin (matches Win11/Chrome guidelines)
     canvas = Image.new("RGBA", (out_size, out_size), (0, 0, 0, 0))
     inner_px = out_size - 2 * int(out_size * 0.025)
     resized = cropped.resize((inner_px, inner_px), Image.Resampling.LANCZOS)
@@ -54,6 +42,126 @@ def build_logo_master(master_path: Path = LOGO_MASTER, out_size: int = 512) -> I
     full_img.paste(resized, (offset, offset))
     canvas.paste(full_img, (0, 0), mask)
     return canvas
+
+
+def build_logo_master(master_path: Path = LOGO_MASTER, out_size: int = 512) -> Image.Image:
+    """Crop the exact centered glass squircle from logo_master.jpg and apply a 4x supersampled transparent alpha mask."""
+    im = Image.open(master_path).convert("RGBA")
+    w, h = im.size
+    if (w, h) == (2000, 2000):
+        # Exact glass bezel bounds verified on 2000x2000 master: [388, 388, 1612, 1612] (1224x1224)
+        crop_box = (388, 388, 1612, 1612)
+        radius_ratio = SQUIRCLE_RADIUS_RATIO
+    else:
+        # Generic fallback: center 62% square crop
+        side = int(min(w, h) * 0.62)
+        x0 = (w - side) // 2
+        y0 = (h - side) // 2
+        crop_box = (x0, y0, x0 + side, y0 + side)
+        radius_ratio = 0.21
+
+    cropped = im.crop(crop_box)
+    return _apply_squircle_mask(cropped, out_size=out_size, radius_ratio=radius_ratio)
+
+
+def _find_ffmpeg_exe() -> str:
+    try:
+        import static_ffmpeg
+
+        ffmpeg_path, _ = static_ffmpeg.run.get_or_fetch_platform_executables_else_raise()
+        if ffmpeg_path and Path(ffmpeg_path).is_file():
+            return str(ffmpeg_path)
+    except Exception:
+        pass
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    raise FileNotFoundError("ffmpeg introuvable pour extraire les frames de l'animation.")
+
+
+def build_logo_animation_frames(
+    master_path: Path = ANIM_MASTER,
+    fps: int = 16,
+    out_size: int = 128,
+) -> list[Image.Image]:
+    """Extract frames from the logo animation video, crop to the glass squircle, and apply the shared alpha mask."""
+    ffmpeg_exe = _find_ffmpeg_exe()
+    frames: list[Image.Image] = []
+    with tempfile.TemporaryDirectory(prefix="webaspi_anim_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        pattern = tmp_path / "frame_%04d.png"
+        subprocess.run(
+            [
+                ffmpeg_exe,
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(master_path),
+                "-an",
+                "-vf",
+                f"fps={fps}",
+                str(pattern),
+            ],
+            check=True,
+        )
+        frame_files = sorted(tmp_path.glob("frame_*.png"))
+        if not frame_files:
+            raise RuntimeError(f"Aucune image extraite depuis {master_path}")
+
+        for fpath in frame_files:
+            with Image.open(fpath) as raw:
+                im = raw.convert("RGBA")
+                w, h = im.size
+                if (w, h) == (1280, 720):
+                    # Verified glass bezel bounds in 1280x720 animation master
+                    crop_box = (249, 0, 1031, 720)
+                else:
+                    side = min(w, h)
+                    x0 = (w - side) // 2
+                    y0 = (h - side) // 2
+                    crop_box = (x0, y0, x0 + side, y0 + side)
+                cropped = im.crop(crop_box)
+                frames.append(_apply_squircle_mask(cropped, out_size=out_size, radius_ratio=SQUIRCLE_RADIUS_RATIO))
+    return frames
+
+
+def _save_animated_webp(frames: list[Image.Image], out_path: Path, fps: int) -> None:
+    duration_ms = max(20, int(round(1000.0 / fps)))
+    frames[0].save(
+        out_path,
+        format="WEBP",
+        save_all=True,
+        append_images=frames[1:],
+        duration=duration_ms,
+        loop=0,
+        quality=82,
+        method=4,
+        minimize_size=True,
+    )
+
+
+def generate_animation_assets(master_path: Path = ANIM_MASTER) -> tuple[Path, Path] | None:
+    """Generate animated RGBA WebP assets for the UI sidebar (128px @ 16fps) and desktop icons (64px @ 8fps)."""
+    if not master_path.is_file():
+        return None
+
+    ui_anim_path = UI_ASSETS_DIR / "logo_anim.webp"
+    desktop_anim_path = ASSETS_DIR / "webaspi_anim.webp"
+
+    ui_frames = build_logo_animation_frames(master_path, fps=16, out_size=128)
+    _save_animated_webp(ui_frames, ui_anim_path, fps=16)
+
+    desktop_frames = build_logo_animation_frames(master_path, fps=8, out_size=64)
+    _save_animated_webp(desktop_frames, desktop_anim_path, fps=8)
+
+    ui_kb = ui_anim_path.stat().st_size / 1024.0
+    desk_kb = desktop_anim_path.stat().st_size / 1024.0
+    print(
+        f"Generated animation assets: {ui_anim_path} ({len(ui_frames)} frames, {ui_kb:.1f} Ko), "
+        f"{desktop_anim_path} ({len(desktop_frames)} frames, {desk_kb:.1f} Ko)"
+    )
+    return ui_anim_path, desktop_anim_path
 
 
 def build_title_master(master_path: Path = TITLE_MASTER) -> Image.Image:
@@ -188,6 +296,10 @@ def main() -> None:
     for s in (16, 32, 48, 128):
         logo.resize((s, s), Image.Resampling.LANCZOS).save(EXT_ICONS_DIR / f"icon{s}.png", format="PNG")
     _resize_by_width(title, 320).save(EXT_ICONS_DIR / "title.png", format="PNG")
+
+    # 5. Animated RGBA WebP assets (UI sidebar + desktop taskbar/tray)
+    if "--skip-anim" not in sys.argv:
+        generate_animation_assets(ANIM_MASTER)
 
     if "--preview" in sys.argv:
         idx = sys.argv.index("--preview")

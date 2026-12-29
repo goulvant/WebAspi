@@ -1,12 +1,12 @@
 ================================================================================
-  WebAspi v1.0.0 — Guide d'installation rapide (Windows)
+  WebAspi v1.0.1 — Guide d'installation rapide (Windows)
 ================================================================================
 
 1. Avertissement Windows SmartScreen
 ------------------------------------
 Comme WebAspi est un logiciel gratuit distribué sans certificat de signature
 numérique payant, Windows peut afficher un écran bleu « Windows a protégé
-votre ordinateur » au premier lancement de WebAspi-Setup-1.0.0.exe.
+votre ordinateur » au premier lancement de WebAspi-Setup-1.0.1.exe.
   -> Clique sur « Informations complémentaires »
   -> Puis sur « Exécuter quand même »
 

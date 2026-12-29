@@ -36,6 +36,7 @@ class TrayController:
         self._is_discreet = is_discreet
         self._on_open_folder = on_open_folder
         self._on_quit = on_quit
+        self._static_image = _load_tray_image()
         self._icon = None
 
     def start(self) -> bool:
@@ -53,12 +54,32 @@ class TrayController:
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Quitter WebAspi", lambda icon, item: self._on_quit()),
             )
-            self._icon = pystray.Icon(APP_NAME, _load_tray_image(), APP_NAME, menu)
+            self._icon = pystray.Icon(APP_NAME, self._static_image, APP_NAME, menu)
             self._icon.run_detached()
             return True
         except Exception:
             self._icon = None
             return False
+
+    def set_icon_image(self, image: Image.Image) -> None:
+        if self._icon is None:
+            return
+        try:
+            self._icon.icon = image
+        except Exception:
+            pass
+
+    def set_title(self, title: str) -> None:
+        if self._icon is None:
+            return
+        try:
+            self._icon.title = title
+        except Exception:
+            pass
+
+    def reset_icon(self) -> None:
+        self.set_icon_image(self._static_image)
+        self.set_title(APP_NAME)
 
     def stop(self) -> None:
         if self._icon is not None:

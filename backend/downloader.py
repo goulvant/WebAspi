@@ -149,9 +149,32 @@ class DownloadManager:
         self._custom_titled_ids: set[str] = set()
         self._active_ids: set[str] = set()
         self._queue: list[str] = []
+        self._activity_listeners: list[Callable[[bool], None]] = []
+        self._was_active: bool = False
         max_workers = max(1, min(6, int(self.storage.get_settings().get("max_concurrent", 2))))
         self._max_workers = max_workers
         self._executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="webaspi-dl")
+
+    def has_active_downloads(self) -> bool:
+        with self._lock:
+            return bool(self._active_ids)
+
+    def add_activity_listener(self, callback: Callable[[bool], None]) -> None:
+        with self._lock:
+            self._activity_listeners.append(callback)
+
+    def _notify_activity_if_changed(self) -> None:
+        with self._lock:
+            active = bool(self._active_ids)
+            if active == self._was_active:
+                return
+            self._was_active = active
+            listeners = list(self._activity_listeners)
+        for cb in listeners:
+            try:
+                cb(active)
+            except Exception:
+                pass
 
     def _notify(self) -> None:
         if self._on_update:
@@ -161,6 +184,7 @@ class DownloadManager:
         with self._lock:
             self._max_workers = max(1, min(6, int(max_concurrent)))
             self._dispatch_locked()
+        self._notify_activity_if_changed()
 
     def enqueue(
         self,
@@ -245,6 +269,7 @@ class DownloadManager:
             self._queue.append(record["id"])
             self._dispatch_locked()
 
+        self._notify_activity_if_changed()
         self._notify()
         return record
 
@@ -294,6 +319,7 @@ class DownloadManager:
             if dl_id not in self._queue and dl_id not in self._active_ids:
                 self._queue.append(dl_id)
             self._dispatch_locked()
+        self._notify_activity_if_changed()
         self._notify()
         return updated
 
@@ -627,6 +653,7 @@ class DownloadManager:
             self._cancel_events.pop(dl_id, None)
             self._custom_titled_ids.discard(dl_id)
             self._dispatch_locked()
+        self._notify_activity_if_changed()
         self._notify()
 
     def shutdown(self) -> None:
@@ -634,6 +661,8 @@ class DownloadManager:
             for ev in self._cancel_events.values():
                 ev.set()
             self._queue.clear()
+            self._active_ids.clear()
+        self._notify_activity_if_changed()
         self._executor.shutdown(wait=False, cancel_futures=True)
 
 

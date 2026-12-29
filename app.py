@@ -18,6 +18,7 @@ from backend.py_overrides import install_py_overrides
 install_py_overrides()
 
 from backend.config import API_BASE_URL, API_HOST, API_PORT, APP_NAME, ASSETS_DIR, get_data_dir
+from backend.icon_animator import DesktopIconAnimator, find_win32_hwnd
 from backend.server import create_app
 from backend.tray import TrayController
 
@@ -34,36 +35,16 @@ def _set_windows_app_id() -> None:
         pass
 
 
-def _apply_win32_window_icon(window_title: str, ico_path: Path) -> None:
-    """Apply WM_SETICON (small & big) to the PyWebView Win32 HWND for titlebar, taskbar, and Alt+Tab."""
-    if os.name != "nt" or not ico_path.exists():
-        return
-    try:
-        user32 = ctypes.windll.user32
-        IMAGE_ICON = 1
-        LR_LOADFROMFILE = 0x0010
-        LR_DEFAULTSIZE = 0x0040
-        WM_SETICON = 0x0080
-        ICON_SMALL = 0
-        ICON_BIG = 1
-
-        hwnd = 0
-        for _ in range(20):
-            hwnd = user32.FindWindowW(None, window_title)
-            if hwnd:
-                break
-            time.sleep(0.1)
-        if not hwnd:
-            return
-
-        hicon_big = user32.LoadImageW(0, str(ico_path), IMAGE_ICON, 48, 48, LR_LOADFROMFILE | LR_DEFAULTSIZE)
-        hicon_small = user32.LoadImageW(0, str(ico_path), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
-        if hicon_big:
-            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big)
-        if hicon_small:
-            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small)
-    except Exception:
-        pass
+def _find_window_hwnd_with_retry(window_title: str, retries: int = 20, delay_s: float = 0.1) -> int | None:
+    """Poll briefly for the PyWebView Win32 HWND after the window is shown."""
+    if os.name != "nt":
+        return None
+    for _ in range(retries):
+        hwnd = find_win32_hwnd(window_title)
+        if hwnd:
+            return hwnd
+        time.sleep(delay_s)
+    return None
 
 
 def _ensure_stdio() -> None:
@@ -162,6 +143,7 @@ def main() -> None:
 
     quitting = {"value": False}
     window_ref: dict[str, object | None] = {"win": None}
+    animator: DesktopIconAnimator | None = None
 
     def show_window() -> None:
         win = window_ref["win"]
@@ -174,6 +156,8 @@ def main() -> None:
                     win.on_top = False
                 except Exception:
                     pass
+                if animator is not None:
+                    animator.sync_window_icon()
             except Exception:
                 pass
 
@@ -196,6 +180,8 @@ def main() -> None:
 
     def quit_app() -> None:
         quitting["value"] = True
+        if animator is not None:
+            animator.stop()
         tray.stop()
         win = window_ref["win"]
         if win is not None:
@@ -213,6 +199,10 @@ def main() -> None:
         on_quit=quit_app,
     )
     tray_started = tray.start()
+
+    animator = DesktopIconAnimator(tray=tray)
+    animator.start()
+    fastapi_app.state.manager.add_activity_listener(animator.set_active)
 
     try:
         import webview
@@ -256,11 +246,12 @@ def main() -> None:
         ico_path = ASSETS_DIR / "webaspi.ico"
 
         def on_shown() -> None:
-            threading.Thread(
-                target=_apply_win32_window_icon,
-                args=(APP_NAME, ico_path),
-                daemon=True,
-            ).start()
+            def _attach() -> None:
+                hwnd = _find_window_hwnd_with_retry(APP_NAME)
+                if hwnd and animator is not None:
+                    animator.attach_window(hwnd)
+
+            threading.Thread(target=_attach, daemon=True).start()
 
         win.events.shown += on_shown
         webview_cache_dir = get_data_dir() / "webview_cache"
@@ -279,6 +270,8 @@ def main() -> None:
         except KeyboardInterrupt:
             pass
     finally:
+        if animator is not None:
+            animator.stop()
         tray.stop()
         server.should_exit = True
         _release_windows_mutex(mutex_handle)

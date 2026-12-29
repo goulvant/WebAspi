@@ -16,13 +16,14 @@ INSTALLER_DIR = ROOT / "installer"
 VERSION_FILE = INSTALLER_DIR / "version_info.txt"
 GUIDE_FILE = INSTALLER_DIR / "GUIDE_INSTALLATION.txt"
 ISS_FILE = INSTALLER_DIR / "webaspi.iss"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 FINAL_ASSETS = (
     "webaspi.ico",
     "webaspi_logo.png",
     "webaspi_title.png",
     "webaspi_tray.png",
+    "webaspi_anim.webp",
 )
 
 HIDDEN_IMPORTS = (

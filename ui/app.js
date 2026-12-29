@@ -37,6 +37,7 @@ const appState = {
   settingsLoaded: false,
   prevDownloadStatus: new Map(), // id -> status
   unreadHistoryErrors: 0,
+  isLogoAnimating: false,
   activeTab: "picker",
   ws: null,
 };
@@ -303,6 +304,22 @@ function parseTabKey(tabKey) {
   return { client_id, tab_id };
 }
 
+function updateBrandLogoAnimation(isDownloading) {
+  const active = Boolean(isDownloading);
+  if (active === appState.isLogoAnimating) return;
+  appState.isLogoAnimating = active;
+  const wrap = $("brand-logo-wrap");
+  const animImg = $("brand-logo-anim");
+  if (!wrap || !animImg) return;
+  if (active) {
+    animImg.src = `/static/assets/logo_anim.webp?t=${Date.now()}`;
+    wrap.classList.add("is-downloading");
+  } else {
+    wrap.classList.remove("is-downloading");
+    animImg.removeAttribute("src");
+  }
+}
+
 function renderStatus() {
   const ext = $("ext-status");
   const clients = (appState.extension && appState.extension.clients) || [];
@@ -352,6 +369,9 @@ function renderStatus() {
   const badge = $("badge-queue");
   badge.textContent = String(activeCount);
   badge.classList.toggle("hidden", activeCount === 0);
+
+  const isDownloading = appState.downloads.some((d) => d.status === "downloading" || d.status === "processing");
+  updateBrandLogoAnimation(isDownloading);
 }
 
 function renderTabsSelect() {
