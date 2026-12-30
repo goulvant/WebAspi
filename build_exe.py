@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shutil
 import subprocess
@@ -15,8 +16,10 @@ EXT_DIR = ROOT / "extension"
 INSTALLER_DIR = ROOT / "installer"
 VERSION_FILE = INSTALLER_DIR / "version_info.txt"
 GUIDE_FILE = INSTALLER_DIR / "GUIDE_INSTALLATION.txt"
+GUIDE_PDF_FILE = INSTALLER_DIR / "GUIDE_INSTALLATION_WebAspi_v1.0.0.pdf"
+SBOM_FILE = ROOT / "sbom.cdx.json"
 ISS_FILE = INSTALLER_DIR / "webaspi.iss"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 
 FINAL_ASSETS = (
     "webaspi.ico",
@@ -184,6 +187,33 @@ def build_bundle() -> None:
     print(f"_internal/deno      : {_dir_size_mb(APP_DIST_DIR / '_internal' / 'deno'):.1f} Mo")
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def write_release_checksums(setup_exe: Path) -> Path:
+    """Copy SBOM into dist/ and generate SHA256SUMS.txt for published release artifacts."""
+    artifacts: list[Path] = [setup_exe]
+    if GUIDE_PDF_FILE.is_file():
+        artifacts.append(GUIDE_PDF_FILE)
+    if SBOM_FILE.is_file():
+        dst_sbom = DIST_DIR / SBOM_FILE.name
+        shutil.copy2(SBOM_FILE, dst_sbom)
+        artifacts.append(dst_sbom)
+
+    lines = [f"{_sha256_file(p)}  {p.name}" for p in artifacts]
+    sums_path = DIST_DIR / "SHA256SUMS.txt"
+    sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"Sommes SHA-256 écrites dans : {sums_path}")
+    for line in lines:
+        print(f"  {line}")
+    return sums_path
+
+
 def build_installer() -> Path:
     if not ISS_FILE.is_file():
         raise FileNotFoundError(f"Script Inno Setup introuvable : {ISS_FILE}")
@@ -200,6 +230,7 @@ def build_installer() -> Path:
         raise FileNotFoundError(f"Installateur attendu introuvable : {setup_exe}")
     size_mb = setup_exe.stat().st_size / (1024 * 1024)
     print(f"Installateur généré : {setup_exe} ({size_mb:.1f} Mo)")
+    write_release_checksums(setup_exe)
     return setup_exe
 
 

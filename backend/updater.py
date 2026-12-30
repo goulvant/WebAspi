@@ -1,21 +1,31 @@
-"""Built-in yt-dlp version check and update helper."""
+"""Built-in yt-dlp version check and hardened update helper."""
 from __future__ import annotations
 
 import hashlib
 import importlib
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import zipfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
 import requests
 import yt_dlp
 
 from .config import IS_FROZEN
 from .py_overrides import get_overrides_dir
+
+ALLOWED_WHEEL_HOSTS = frozenset({"files.pythonhosted.org", "pypi.org"})
+MAX_WHEEL_BYTES = 25 * 1024 * 1024  # 25 MiB
+MAX_EXTRACTED_FILES = 2500
+MAX_SINGLE_FILE_BYTES = 15 * 1024 * 1024  # 15 MiB
+MAX_EXTRACTED_BYTES = 60 * 1024 * 1024  # 60 MiB
+_UPDATE_LOCK = threading.Lock()
 
 
 def get_ytdlp_version() -> str:
@@ -27,17 +37,61 @@ def get_ytdlp_version() -> str:
         return "inconnue"
 
 
+def _parse_version_key(version: str) -> tuple[int, ...] | None:
+    """Parse a numeric dot-separated version (e.g. '2026.12.12') without external packaging deps."""
+    m = re.match(r"^\s*v?(\d+(?:\.\d+)*)", str(version or ""))
+    if not m:
+        return None
+    try:
+        return tuple(int(part) for part in m.group(1).split("."))
+    except ValueError:
+        return None
+
+
+def _validate_https_host(url: str) -> str:
+    parsed = urlparse(str(url or "").strip())
+    if parsed.scheme != "https":
+        raise ValueError(f"Schéma non sécurisé refusé pour la mise à jour : {parsed.scheme or 'vide'}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Identifiants intégrés interdits dans l'URL de mise à jour.")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if host not in ALLOWED_WHEEL_HOSTS:
+        raise ValueError(f"Hôte de mise à jour non autorisé : {host or 'inconnu'}")
+    return str(url).strip()
+
+
+def _safe_pypi_get(url: str, *, stream: bool = False, timeout: int = 15, max_redirects: int = 3) -> requests.Response:
+    """Perform HTTPS GET restricted strictly to PyPI allowlisted hosts across redirects."""
+    sess = requests.Session()
+    sess.trust_env = False
+    current = _validate_https_host(url)
+    for _ in range(max_redirects + 1):
+        resp = sess.get(current, stream=stream, timeout=timeout, allow_redirects=False)
+        if resp.is_redirect or resp.status_code in (301, 302, 303, 307, 308):
+            location = resp.headers.get("Location")
+            resp.close()
+            if not location:
+                raise ValueError("Redirection invalide lors de la mise à jour.")
+            current = _validate_https_host(urljoin(current, location.strip()))
+            continue
+        return resp
+    raise ValueError("Trop de redirections lors de la mise à jour.")
+
+
 def check_ytdlp_update() -> dict[str, Any]:
     current = get_ytdlp_version()
     try:
-        resp = requests.get("https://pypi.org/pypi/yt-dlp/json", timeout=8)
+        resp = _safe_pypi_get("https://pypi.org/pypi/yt-dlp/json", timeout=8)
         resp.raise_for_status()
         latest = str(resp.json()["info"]["version"])
+        cur_key = _parse_version_key(current)
+        lat_key = _parse_version_key(latest)
+        update_available = (lat_key > cur_key) if (cur_key and lat_key) else (latest != current)
         return {
             "ok": True,
             "current": current,
             "latest": latest,
-            "update_available": latest != current,
+            "update_available": update_available,
         }
     except Exception as exc:
         return {
@@ -68,10 +122,11 @@ def _safe_extract_package_from_wheel(
     top_dir: str,
     staging_dir: Path,
 ) -> Path:
-    """Safely extract only ``top_dir/...`` entries from a wheel into ``staging_dir``."""
+    """Safely extract only ``top_dir/...`` entries from a wheel into ``staging_dir`` with zip-bomb quotas."""
     prefix = f"{top_dir}/"
     staging_resolved = staging_dir.resolve()
-    extracted = 0
+    extracted_files = 0
+    total_written = 0
 
     with zipfile.ZipFile(wheel_path, "r") as zf:
         for member in zf.infolist():
@@ -94,13 +149,29 @@ def _safe_extract_package_from_wheel(
                 dest.mkdir(parents=True, exist_ok=True)
                 continue
 
+            extracted_files += 1
+            if extracted_files > MAX_EXTRACTED_FILES:
+                raise ValueError("Archive wheel refusée : nombre maximal de fichiers dépassé.")
+            if member.file_size > MAX_SINGLE_FILE_BYTES:
+                raise ValueError(f"Fichier trop volumineux dans la wheel : {name}")
+
             dest.parent.mkdir(parents=True, exist_ok=True)
+            file_written = 0
             with zf.open(member, "r") as src, open(dest, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-            extracted += 1
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    file_written += len(chunk)
+                    total_written += len(chunk)
+                    if file_written > MAX_SINGLE_FILE_BYTES:
+                        raise ValueError(f"Fichier décompressé trop volumineux dans la wheel : {name}")
+                    if total_written > MAX_EXTRACTED_BYTES:
+                        raise ValueError("Archive wheel refusée : taille totale décompressée dépassée.")
+                    dst.write(chunk)
 
     pkg_dir = staging_resolved / top_dir
-    if extracted == 0 or not (pkg_dir / "__init__.py").is_file():
+    if extracted_files == 0 or not (pkg_dir / "__init__.py").is_file():
         raise RuntimeError(f"Contenu invalide dans la wheel pour le module {top_dir}.")
     if top_dir == "yt_dlp" and not (pkg_dir / "version.py").is_file():
         raise RuntimeError("Fichier yt_dlp/version.py manquant dans la wheel.")
@@ -113,19 +184,35 @@ def _download_and_extract_pure_wheel(
     package_name: str,
     top_dir: str,
     overrides_dir: Path,
-) -> tuple[str, Path]:
-    """Download the latest pure-Python wheel from PyPI, verify SHA-256, and swap it in."""
+    *,
+    current_version: str | None = None,
+) -> tuple[str, Path, bool]:
+    """Download the latest pure-Python wheel from PyPI, verify SHA-256 & version monotonicity, and swap it in.
+
+    Returns (version, target_dir, updated_bool).
+    """
     overrides_dir.mkdir(parents=True, exist_ok=True)
-    resp = requests.get(f"https://pypi.org/pypi/{package_name}/json", timeout=15)
+    resp = _safe_pypi_get(f"https://pypi.org/pypi/{package_name}/json", timeout=15)
     resp.raise_for_status()
     payload = resp.json()
     latest_version = str(payload["info"]["version"])
-    wheel_info = _select_pure_wheel(payload.get("urls") or [])
 
-    wheel_url = str(wheel_info["url"])
+    if current_version:
+        cur_key = _parse_version_key(current_version)
+        lat_key = _parse_version_key(latest_version)
+        if cur_key is not None and lat_key is not None:
+            if lat_key < cur_key:
+                raise ValueError(
+                    f"Rétrogradation refusée pour {package_name} ({current_version} → {latest_version})."
+                )
+            if lat_key == cur_key:
+                return latest_version, overrides_dir / top_dir, False
+
+    wheel_info = _select_pure_wheel(payload.get("urls") or [])
+    wheel_url = _validate_https_host(str(wheel_info["url"]))
     expected_sha256 = str((wheel_info.get("digests") or {}).get("sha256") or "").lower().strip()
-    if not expected_sha256:
-        raise RuntimeError(f"Empreinte SHA-256 absente pour {package_name} {latest_version}.")
+    if not expected_sha256 or len(expected_sha256) != 64:
+        raise RuntimeError(f"Empreinte SHA-256 absente ou invalide pour {package_name} {latest_version}.")
 
     staging_dir = overrides_dir / f".staging_{top_dir}"
     backup_dir = overrides_dir / f"._old_{top_dir}"
@@ -146,12 +233,17 @@ def _download_and_extract_pure_wheel(
         ) as tmp_file:
             tmp_wheel_path = Path(tmp_file.name)
             digest = hashlib.sha256()
-            with requests.get(wheel_url, stream=True, timeout=30) as dl:
+            downloaded_bytes = 0
+            with _safe_pypi_get(wheel_url, stream=True, timeout=30) as dl:
                 dl.raise_for_status()
                 for chunk in dl.iter_content(chunk_size=65536):
-                    if chunk:
-                        digest.update(chunk)
-                        tmp_file.write(chunk)
+                    if not chunk:
+                        continue
+                    downloaded_bytes += len(chunk)
+                    if downloaded_bytes > MAX_WHEEL_BYTES:
+                        raise ValueError(f"Wheel {package_name} refusée : taille maximale dépassée.")
+                    digest.update(chunk)
+                    tmp_file.write(chunk)
 
         actual_sha256 = digest.hexdigest().lower()
         if actual_sha256 != expected_sha256:
@@ -178,7 +270,7 @@ def _download_and_extract_pure_wheel(
 
         if backup_dir.exists():
             shutil.rmtree(backup_dir, ignore_errors=True)
-        return latest_version, target_dir
+        return latest_version, target_dir, True
     finally:
         if tmp_wheel_path and tmp_wheel_path.exists():
             try:
@@ -190,66 +282,87 @@ def _download_and_extract_pure_wheel(
 
 
 def update_ytdlp() -> dict[str, Any]:
-    before = get_ytdlp_version()
-    if IS_FROZEN:
-        overrides_dir = get_overrides_dir()
-        try:
-            latest_ver, _ = _download_and_extract_pure_wheel("yt-dlp", "yt_dlp", overrides_dir)
-            ejs_note = ""
+    if not _UPDATE_LOCK.acquire(blocking=False):
+        return {
+            "ok": False,
+            "before": get_ytdlp_version(),
+            "after": get_ytdlp_version(),
+            "error": "Une mise à jour de yt-dlp est déjà en cours.",
+        }
+    try:
+        before = get_ytdlp_version()
+        if IS_FROZEN:
+            overrides_dir = get_overrides_dir()
             try:
-                ejs_ver, _ = _download_and_extract_pure_wheel(
-                    "yt-dlp-ejs", "yt_dlp_ejs", overrides_dir
+                latest_ver, _, changed = _download_and_extract_pure_wheel(
+                    "yt-dlp", "yt_dlp", overrides_dir, current_version=before
                 )
-                ejs_note = f" + yt-dlp-ejs v{ejs_ver}"
-            except Exception:
-                pass
+                ejs_note = ""
+                ejs_warning: str | None = None
+                try:
+                    ejs_ver, _, _ = _download_and_extract_pure_wheel(
+                        "yt-dlp-ejs", "yt_dlp_ejs", overrides_dir
+                    )
+                    ejs_note = f" + yt-dlp-ejs v{ejs_ver}"
+                except Exception as ejs_exc:
+                    ejs_warning = f"yt-dlp-ejs non mis à jour : {str(ejs_exc)[:160]}"
 
-            if latest_ver == before:
+                if not changed:
+                    msg = f"yt-dlp est déjà à jour (v{latest_ver}){ejs_note}."
+                    if ejs_warning:
+                        msg += f" ({ejs_warning})"
+                    return {
+                        "ok": True,
+                        "before": before,
+                        "after": latest_ver,
+                        "restart_required": False,
+                        "warning": ejs_warning,
+                        "message": msg,
+                    }
+                msg = (
+                    f"yt-dlp mis à jour : {before} → {latest_ver}{ejs_note} "
+                    "(redémarre WebAspi pour activer la nouvelle version)."
+                )
+                if ejs_warning:
+                    msg += f" ({ejs_warning})"
                 return {
                     "ok": True,
                     "before": before,
                     "after": latest_ver,
-                    "restart_required": False,
-                    "message": f"yt-dlp est déjà à jour (v{latest_ver}){ejs_note}.",
+                    "restart_required": True,
+                    "warning": ejs_warning,
+                    "message": msg,
                 }
+            except Exception as exc:
+                return {"ok": False, "before": before, "after": before, "error": str(exc)[:300]}
+
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--upgrade", "--only-binary=:all:", "yt-dlp"],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if proc.returncode != 0:
+                return {
+                    "ok": False,
+                    "before": before,
+                    "after": before,
+                    "error": (proc.stderr or proc.stdout or "Erreur pip")[:400],
+                }
+            importlib.reload(yt_dlp.version)
+            after = get_ytdlp_version()
             return {
                 "ok": True,
                 "before": before,
-                "after": latest_ver,
-                "restart_required": True,
+                "after": after,
                 "message": (
-                    f"yt-dlp mis à jour : {before} → {latest_ver}{ejs_note} "
-                    "(redémarre WebAspi pour activer la nouvelle version)."
+                    f"yt-dlp mis à jour : {before} → {after} (redémarre WebAspi pour activer le nouveau module)."
+                    if after != before
+                    else f"yt-dlp est déjà à jour (v{after})."
                 ),
             }
         except Exception as exc:
             return {"ok": False, "before": before, "after": before, "error": str(exc)[:300]}
-
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if proc.returncode != 0:
-            return {
-                "ok": False,
-                "before": before,
-                "after": before,
-                "error": (proc.stderr or proc.stdout or "Erreur pip")[:400],
-            }
-        importlib.reload(yt_dlp.version)
-        after = get_ytdlp_version()
-        return {
-            "ok": True,
-            "before": before,
-            "after": after,
-            "message": (
-                f"yt-dlp mis à jour : {before} → {after} (redémarre WebAspi pour activer le nouveau module)."
-                if after != before
-                else f"yt-dlp est déjà à jour (v{after})."
-            ),
-        }
-    except Exception as exc:
-        return {"ok": False, "before": before, "after": before, "error": str(exc)[:300]}
+    finally:
+        _UPDATE_LOCK.release()

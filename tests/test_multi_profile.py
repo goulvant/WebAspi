@@ -9,6 +9,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from backend.server import create_app
+from tests.conftest import TEST_BASE_URL, WS_HEADERS, authenticate_extension_ws
 
 
 def _start_mock_profile(
@@ -27,20 +28,17 @@ def _start_mock_profile(
     keep_alive_until: threading.Event | None = None,
 ) -> threading.Thread:
     def loop() -> None:
-        with client.websocket_connect("/ws/extension") as ws:
-            ws.send_json(
-                {
-                    "type": "auth",
-                    "token": token,
-                    "info": {
-                        "client_id": client_id,
-                        "profile_name": profile_name,
-                        "browser": "Chrome",
-                        "version": "1.0.0",
-                    },
-                }
+        with client.websocket_connect("/ws/extension", headers=WS_HEADERS) as ws:
+            authenticate_extension_ws(
+                ws,
+                token,
+                info={
+                    "client_id": client_id,
+                    "profile_name": profile_name,
+                    "browser": "Chrome",
+                    "version": "1.0.2",
+                },
             )
-            assert ws.receive_json()["type"] == "auth_ok"
             ready_event.set()
 
             if focus_after_event is not None:
@@ -127,7 +125,7 @@ def _start_mock_profile(
 
 def test_two_chrome_profiles_stay_connected_simultaneously(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "mp.db", token_path=tmp_path / "tok.txt")
-    with TestClient(app) as client:
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
         token = app.state.security.pairing_token
         headers = {"X-WebAspi-UI-Key": app.state.security.ui_session_key}
         ready_a, ready_b = threading.Event(), threading.Event()
@@ -162,7 +160,7 @@ def test_two_chrome_profiles_stay_connected_simultaneously(tmp_path: Path) -> No
 
 def test_strict_ram_cookie_isolation_on_colliding_tab_ids(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "iso.db", token_path=tmp_path / "tok.txt")
-    with TestClient(app) as client:
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
         token = app.state.security.pairing_token
         headers = {"X-WebAspi-UI-Key": app.state.security.ui_session_key}
         ready_a, ready_b = threading.Event(), threading.Event()
@@ -229,7 +227,7 @@ def test_strict_ram_cookie_isolation_on_colliding_tab_ids(tmp_path: Path) -> Non
 
 def test_auto_capture_targets_most_recently_focused_profile(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "focus.db", token_path=tmp_path / "tok.txt")
-    with TestClient(app) as client:
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
         token = app.state.security.pairing_token
         headers = {"X-WebAspi-UI-Key": app.state.security.ui_session_key}
         ready_a, ready_b = threading.Event(), threading.Event()

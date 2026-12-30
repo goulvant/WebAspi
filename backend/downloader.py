@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -16,15 +17,21 @@ from yt_dlp.utils import DownloadError, download_range_func
 from .config import find_ffmpeg_dir, get_ytdlp_js_opts
 from .detector import DEFAULT_UA, extract_site_name, is_valid_http_url, normalize_social_url
 from .ephemeral import EphemeralMemoryStore, build_cookiefile_buffer
+from .fs_browser import assert_allowed_browse_or_output_path
+from .net_safety import assert_public_http_url, install_ytdlp_ssrf_guard
 from .storage import Storage
 
 _ILLEGAL_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_WIN_RESERVED_RE = re.compile(r"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])$", re.IGNORECASE)
 VALID_AUDIO_BITRATES = {"320", "256", "192", "128", "96"}
-_RESERVED_NAMES = {
-    "CON", "PRN", "AUX", "NUL",
-    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-}
+SAFE_OPEN_EXTENSIONS = frozenset(
+    {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".mp3", ".m4a", ".opus", ".ogg", ".wav", ".flac", ".srt", ".vtt"}
+)
+
+
+def escape_outtmpl_literal(value: str) -> str:
+    """Escape yt-dlp outtmpl metacharacters ('%' and '$') as defense in depth."""
+    return str(value or "").replace("%", "%%").replace("$", "$$")
 
 
 def resolve_audio_bitrate(quality: str | None) -> str:
@@ -102,12 +109,13 @@ class _CancelledError(Exception):
 
 
 def sanitize_filename(name: str, max_len: int = 140) -> str:
-    """Clean a filename stem safely for Windows NTFS."""
+    """Clean a filename stem safely for Windows NTFS (including reserved names with extensions/Unicode digits)."""
     cleaned = _ILLEGAL_CHARS_RE.sub(" ", name or "video")
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     if not cleaned:
         cleaned = "video"
-    if cleaned.upper() in _RESERVED_NAMES:
+    base_part = cleaned.split(".", 1)[0].rstrip(" .")
+    if _WIN_RESERVED_RE.match(base_part):
         cleaned = f"{cleaned}_video"
     return cleaned[:max_len].strip(" .") or "video"
 
@@ -208,12 +216,15 @@ class DownloadManager:
         cookies: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if not is_valid_http_url(url):
-            raise ValueError("URL invalide : utilise http:// ou https://.")
+            raise ValueError("URL invalide ou non autorisée (http/https public uniquement).")
+        assert_public_http_url(url, require_dns=False)
 
         norm_start, norm_end, _, _ = validate_clip_range(clip_start, clip_end)
 
         settings = self.storage.get_settings()
-        base_dir = Path(output_dir or settings["download_dir"]).expanduser()
+        base_dir = assert_allowed_browse_or_output_path(
+            output_dir or settings["download_dir"], for_write=True
+        )
         site_name = extract_site_name(page_url or url)
         if settings.get("organize_by_site"):
             target_dir = base_dir / sanitize_filename(site_name, max_len=48)
@@ -469,10 +480,12 @@ class DownloadManager:
             e_slug = clip_end.replace(":", "-") if clip_end else "fin"
             stem_base = f"{stem_base} [{s_slug}_{e_slug}]"
 
-        # Unique non-colliding filename stem
-        with self._naming_lock:
-            unique_stem = resolve_unique_stem(out_dir, stem_base)
-            outtmpl = str(out_dir / f"{unique_stem}.%(ext)s")
+        # Download inside a job-isolated staging folder with a LITERAL fixed outtmpl:
+        # untrusted titles NEVER reach yt-dlp's template engine (prevents WA-02 cookie leak)
+        # and cleanup NEVER deletes pre-existing user files like Vacances.jpg (WA-11).
+        job_tmp_dir = out_dir / f".webaspi_tmp_{sanitize_filename(dl_id, max_len=48)}"
+        job_tmp_dir.mkdir(parents=True, exist_ok=True)
+        outtmpl = str(job_tmp_dir / "media.%(ext)s")
 
         headers: dict[str, str] = {"User-Agent": DEFAULT_UA}
         for k, v in (item.get("headers") or {}).items():
@@ -556,8 +569,11 @@ class DownloadManager:
 
         final_path: str | None = None
         try:
+            assert_public_http_url(target_url, require_dns=True)
+
             def _execute_ydl(opts: dict[str, Any]):
                 with yt_dlp.YoutubeDL(opts) as ydl:
+                    install_ytdlp_ssrf_guard(ydl)
                     extracted = ydl.extract_info(target_url, download=True)
                     if (
                         extracted
@@ -577,24 +593,58 @@ class DownloadManager:
                     return fp
 
             try:
-                final_path = _execute_ydl(ydl_opts)
+                staged_path = _execute_ydl(ydl_opts)
             except DownloadError as first_exc:
                 first_msg = str(first_exc).lower()
                 is_drm = any(k in first_msg for k in ("drm", "widevine", "playready"))
                 if "cookiefile" in ydl_opts and not is_drm:
                     retry_opts = dict(ydl_opts)
                     retry_opts.pop("cookiefile", None)
-                    final_path = _execute_ydl(retry_opts)
+                    staged_path = _execute_ydl(retry_opts)
                 else:
                     raise
 
-            if final_path and not Path(final_path).exists():
-                base = Path(final_path).with_suffix("")
-                for ext in (f".{fmt}", ".mp4", ".mkv", ".mp3", ".m4a", ".webm"):
-                    cand = base.with_suffix(ext)
+            # Locate the real final media file inside job_tmp_dir
+            staged_file: Path | None = Path(staged_path) if staged_path else None
+            if not staged_file or not staged_file.exists():
+                for ext in (f".{fmt}", ".mp4", ".mkv", ".mp3", ".m4a", ".webm", ".mov", ".opus"):
+                    cand = job_tmp_dir / f"media{ext}"
                     if cand.exists():
-                        final_path = str(cand)
+                        staged_file = cand
                         break
+            if not staged_file or not staged_file.exists():
+                media_candidates = [
+                    p
+                    for p in job_tmp_dir.iterdir()
+                    if p.is_file() and p.suffix.lower() not in (".jpg", ".jpeg", ".webp", ".png", ".part", ".ytdl")
+                ]
+                if media_candidates:
+                    staged_file = max(media_candidates, key=lambda p: p.stat().st_size)
+
+            # Atomically reserve unique destination name and move final file(s) out of staging dir
+            out_dir_resolved = out_dir.resolve()
+            if staged_file and staged_file.exists():
+                with self._naming_lock:
+                    unique_stem = resolve_unique_stem(out_dir, stem_base)
+                    dest = (out_dir / f"{unique_stem}{staged_file.suffix.lower()}").resolve()
+                    try:
+                        dest.relative_to(out_dir_resolved)
+                    except ValueError as exc:
+                        raise ValueError("Chemin de sortie hors du dossier autorisé.") from exc
+                    shutil.move(str(staged_file), str(dest))
+                    final_path = str(dest)
+
+                    # Move any generated external subtitles (.srt / .vtt) alongside the final video
+                    for sub_file in list(job_tmp_dir.iterdir()):
+                        if not sub_file.is_file() or sub_file.suffix.lower() not in (".srt", ".vtt"):
+                            continue
+                        sub_suffix = sub_file.name[len("media"):] if sub_file.name.startswith("media") else sub_file.suffix
+                        sub_dest = (out_dir / f"{unique_stem}{sub_suffix}").resolve()
+                        try:
+                            sub_dest.relative_to(out_dir_resolved)
+                            shutil.move(str(sub_file), str(sub_dest))
+                        except (ValueError, OSError):
+                            pass
 
             self.storage.update_download(
                 dl_id,
@@ -634,15 +684,8 @@ class DownloadManager:
                 error=str(exc)[:400],
             )
         finally:
-            # Clean up any leftover thumbnail sidecar files so nothing lingers on disk
-            final_resolved = str(Path(final_path).resolve()) if final_path else ""
-            for img_ext in (".jpg", ".jpeg", ".webp", ".png"):
-                sidecar = out_dir / f"{unique_stem}{img_ext}"
-                try:
-                    if sidecar.exists() and str(sidecar.resolve()) != final_resolved:
-                        sidecar.unlink()
-                except OSError:
-                    pass
+            # Remove ONLY the job's private staging folder (never touches pre-existing user files!)
+            shutil.rmtree(job_tmp_dir, ignore_errors=True)
             # Always drop job cookies from RAM when done
             self.ephemeral.pop_job_cookies(dl_id)
             self._finish_worker(dl_id)
@@ -655,6 +698,17 @@ class DownloadManager:
             self._dispatch_locked()
         self._notify_activity_if_changed()
         self._notify()
+
+    def cancel_all_active(self) -> int:
+        """Signal cancellation for all queued/active jobs and immediately drop all job cookies from RAM."""
+        with self._lock:
+            count = len(self._active_ids) + len(self._queue)
+            for ev in self._cancel_events.values():
+                ev.set()
+            for dl_id in list(self._queue) + list(self._active_ids):
+                self.ephemeral.pop_job_cookies(dl_id)
+            self._queue.clear()
+        return count
 
     def shutdown(self) -> None:
         with self._lock:
@@ -680,9 +734,20 @@ def open_in_file_manager(file_path: str) -> bool:
     return False
 
 
-def open_file(file_path: str) -> bool:
+def open_file(file_path: str, expected_dir: str | None = None) -> bool:
+    """Safely open a downloaded media file (blocks symlinks, non-media extensions, and escaping paths)."""
     p = Path(file_path)
-    if p.exists() and os.name == "nt":
-        os.startfile(str(p))  # type: ignore[attr-defined]
+    if not p.exists() or p.is_symlink() or not p.is_file():
+        return False
+    if p.suffix.lower() not in SAFE_OPEN_EXTENSIONS:
+        return False
+    resolved = p.resolve()
+    if expected_dir:
+        try:
+            resolved.relative_to(Path(expected_dir).resolve())
+        except ValueError:
+            return False
+    if os.name == "nt":
+        os.startfile(str(resolved))  # type: ignore[attr-defined]
         return True
     return False

@@ -127,8 +127,8 @@ def main() -> None:
 
     fastapi_app = create_app()
     server = _start_server(fastapi_app)
-    ui_key = fastapi_app.state.security.ui_session_key
-    launch_url = f"{API_BASE_URL}/?ui_key={ui_key}"
+    boot_ticket = fastapi_app.state.security.issue_ui_boot_ticket()
+    launch_url = f"{API_BASE_URL}/#boot={boot_ticket}"
 
     if "--headless" in sys.argv:
         print(f"{APP_NAME} démarré en mode headless sur {API_BASE_URL}")

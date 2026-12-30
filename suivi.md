@@ -1,8 +1,8 @@
 # Suivi du projet WebAspi
 
-> Dernière mise à jour : 2026-12-29. Fichier de reprise pour une nouvelle conversation.
+> Dernière mise à jour : 2026-12-30. Fichier de reprise pour une nouvelle conversation.
 > Dépôt public : https://github.com/goulvant/WebAspi (branche `main`, compte `goulvant`).
-> Release v1.0.1 : https://github.com/goulvant/WebAspi/releases/tag/v1.0.1
+> Release v1.0.2 : https://github.com/goulvant/WebAspi/releases/tag/v1.0.2
 > Dossier local : `C:\Projets\WebAspi`
 
 ## 1. Concept
@@ -18,30 +18,35 @@ Fonction phare : le **Sélecteur visuel**. WebAspi affiche une capture de l'ongl
 WebAspi/
 ├─ app.py                  Point d'entrée : py_overrides, mutex Windows, serveur uvicorn, System Tray, fenêtre PyWebView, icône Windows
 ├─ launch_webaspi.bat      Lanceur (pythonw, sans console)
-├─ build_exe.py            Build PyInstaller (--onedir) + installateur Inno Setup (WebAspi-Setup-1.0.1.exe)
+├─ build_exe.py            Build PyInstaller (--onedir) + installateur Inno Setup (WebAspi-Setup-1.0.2.exe) + SHA256SUMS.txt
 ├─ installer/              webaspi.iss (Inno Setup 6, user-scope sans admin), version_info.txt, GUIDE_INSTALLATION.txt, GUIDE_INSTALLATION_WebAspi_v1.0.0.pdf
-├─ requirements.txt        fastapi, uvicorn, yt-dlp, yt-dlp-ejs, deno, mutagen, pywebview, static-ffmpeg, pystray, Pillow, pytest, httpx, pyinstaller...
+├─ requirements.txt        Dépendances runtime (requests>=2.32.4, Pillow>=11.1.0, fastapi, uvicorn, yt-dlp, deno, pywebview...)
+├─ requirements-dev.txt    Dépendances de test, build et audit (pytest, httpx, pyinstaller, pip-audit, bandit)
+├─ requirements.lock       Verrou exact avec empreintes SHA-256 pour builds reproductibles
+├─ sbom.cdx.json           SBOM CycloneDX 1.5 (paquets Python + ffmpeg/ffprobe/deno)
+├─ .github/workflows/      security-ci.yml (CI GitHub Actions SAST Bandit + pip-audit + pytest, actions épinglées par SHA)
 ├─ suivi.md                Ce fichier
 ├─ backend/
 │  ├─ config.py            Chemins, %APPDATA%\WebAspi, réglages par défaut, détection ffmpeg (ajoute son dossier au PATH) et deno
-│  ├─ security.py          Jeton d'appairage persistant (X-WebAspi-Token) + clé de session UI en RAM (X-WebAspi-UI-Key)
+│  ├─ security.py          Auth mutuelle HMAC-SHA256 extension, session UI HttpOnly+CSRF, ticket unique, rate limiting
+│  ├─ net_safety.py        Validation anti-SSRF (IPs publiques, DNS, redirections, garde yt-dlp urlopen)
 │  ├─ ephemeral.py         Stockage 100 % RAM : captures, flux, cookies (clé (client_id, tab_id)), téléchargements en mode discret
-│  ├─ storage.py           SQLite %APPDATA%\WebAspi\webaspi.db (schéma v2, migrations ALTER TABLE non destructives)
-│  ├─ ws_hub.py            WebSockets : UI + extensions multi-profils, RPC, routage de context_menu_action
+│  ├─ storage.py           SQLite %APPDATA%\WebAspi\webaspi.db (schéma v2, migrations ALTER TABLE, PRAGMA secure_delete=ON)
+│  ├─ ws_hub.py            WebSockets : UI + extensions multi-profils, anti-hijack client_id, révocation sur rotation
 │  ├─ detector.py          Résolution en cascade : yt-dlp -> flux réseau interceptés -> media_src HTML5 -> scan HTML. Détection DRM
-│  ├─ downloader.py        File d'attente concurrente (1 à 6), découpage, pochette/métadonnées, limite de débit, noms uniques, listener d'activité
+│  ├─ downloader.py        File d'attente concurrente, staging isolé outtmpl littéral, découpage, métadonnées, noms Windows sûrs
 │  ├─ icon_animator.py     Animation barre des tâches Windows (HICON/WM_SETICON) et System Tray (pystray) pendant les téléchargements
 │  ├─ presets.py           5 préréglages intégrés + préréglages personnalisés + préréglage par défaut
-│  ├─ fs_browser.py        Navigation sûre dans les dossiers (sélecteur de dossier sombre)
+│  ├─ fs_browser.py        Navigation sûre dans les dossiers (anti-UNC, anti-%APPDATA%\WebAspi, anti-dossiers système)
 │  ├─ py_overrides.py      MetaPathFinder stdlib pour charger des wheels yt-dlp / yt-dlp-ejs mises à jour en mode compilé
-│  ├─ updater.py           Vérification / mise à jour de yt-dlp (wheels pur-Python + SHA-256 en mode .exe, pip en dev)
+│  ├─ updater.py           Vérification / mise à jour de yt-dlp (HTTPS allowlist, SHA-256, anti-downgrade, quotas zip-bomb)
 │  ├─ tray.py              Icône System Tray (pystray) avec mise à jour dynamique d'image et de titre
-│  └─ server.py            API REST + /ws/ui + /ws/extension
-├─ extension/              MV3 : manifest, background.js (service worker), content.js, popup.*, icons/
+│  └─ server.py            API REST (UI-only) + TrustedHost + CSP + no-store + /ws/ui + /ws/extension
+├─ extension/              MV3 (v1.0.2) : manifest, background.js (HMAC mutuel + cookies stricts), content.js, popup.*, icons/
 ├─ ui/                     index.html, styles.css, app.js, assets/ (logo.png, logo_anim.webp, title.png)
-├─ assets/                 generate_assets.py, webaspi.ico, webaspi_logo/title/tray.png, webaspi_anim.webp, source/ (masters .jpg + logo_animation_master.mp4)
-├─ scripts/pre_release_audit.py   Audit complet (syntaxe, JSON, JS, dépendances, pytest)
-└─ tests/                  12 fichiers, 49 tests
+├─ assets/                 generate_assets.py, webaspi.ico, webaspi_logo/title/tray.png, webaspi_anim.webp, source/
+├─ scripts/                pre_release_audit.py (SAST Bandit, pip-audit, hygiène, pytest), generate_lock_and_sbom.py
+└─ tests/                  13 fichiers (dont test_security_audit_regressions.py couvrant WA-01 à WA-14)
 ```
 
 Ports et chemins utiles : API sur `127.0.0.1:47891`. Données utilisateur dans `%APPDATA%\WebAspi\` (base SQLite et `pairing_token.txt`). Téléchargements dans `Téléchargements\WebAspi` par défaut.
@@ -60,6 +65,7 @@ Ports et chemins utiles : API sur `127.0.0.1:47891`. Données utilisateur dans `
 | GitHub | Dépôt public `goulvant/WebAspi` créé et poussé | Fait |
 | Compilation & Release v1.0.0 | Bundle PyInstaller `--onedir`, `py_overrides` (SHA-256), installateur Inno Setup `WebAspi-Setup-1.0.0.exe` (104,2 Mo, sans admin), guide PDF 1 page A4, commit `45cde59`, tag & Release publique `v1.0.0` | Fait, 45 tests OK |
 | Release v1.0.1 (logo animé) | Animation du logo depuis `logo_animation_master.mp4` (`logo_anim.webp` 473,1 Ko UI + `webaspi_anim.webp` 93,8 Ko desktop), `backend/icon_animator.py` (barre des tâches Windows `HICON`/`WM_SETICON` + System Tray `pystray`), listener d'activité backend, installateur `WebAspi-Setup-1.0.1.exe` (104,7 Mo) | Fait, 49 tests OK |
+| Release v1.0.2 (durcissement DSH) | Remédiation complète de l'audit DSH (`WA-01` à `WA-15`) : HMAC mutuel extension, staging `outtmpl` anti-fuite de cookies, anti-SSRF, moindre privilège UI/extension, cookie `HttpOnly`+CSRF, TrustedHost+CSP+`no-store`, updater `yt-dlp` borné, `requirements.lock` SHA-256 + SBOM CycloneDX + CI SAST Bandit/`pip-audit`, réécriture propre de l'historique Git | Fait |
 
 Correctifs notables en cours de route (à connaître) :
 - Sous `pythonw.exe`, `sys.stdout`/`stderr` valent `None` : géré par `_ensure_stdio()` et `log_config=None`.
@@ -85,19 +91,18 @@ Sélecteur visuel et clic libre · sélection multiple (`Ctrl+Clic`) · formats 
 - Dépôt GitHub **public**, sous le compte `goulvant`. Objectif : proposer le logiciel à des amis.
 - Méthode de travail : l'utilisateur veut `/plan` puis son approbation avant tout code. Réponses en français, concises.
 
-## 6. État de la compilation v1.0.1 & points restants
+## 6. État de la compilation v1.0.2 & points restants
 
-- **Compilateur & format validés (Option A)** : installateur unique **`dist/WebAspi-Setup-1.0.1.exe`** (Inno Setup 6.7.3, `PrivilegesRequired=lowest`, installation dans `%LOCALAPPDATA%\Programs\WebAspi`, **sans droits admin**, raccourcis Bureau/Menu Démarrer, mutex `Local\WebAspiDesktopMutex`, désinstalleur propre).
-- **Bundle embarqué** : PyInstaller `--onedir` (**340,6 Mo** décompressés dont `static-ffmpeg` 189,1 Mo + `deno` 96,5 Mo, compressé en **104,7 Mo** par LZMA2, soit +0,5 Mo pour les 2 WebP animés). Inclut `yt_dlp_ejs` (solveurs JS), `webview`, `assets/` finaux (sans `assets/source/`), `webaspi_anim.webp`, `ui/assets/logo_anim.webp`, `extension/` et `GUIDE_INSTALLATION.txt`.
-- **Mise à jour `yt-dlp` en mode `.exe`** : opérationnelle via `backend/py_overrides.py` (`MetaPathFinder` stdlib inséré avant `PyiFrozenImporter` dans `sys.meta_path`) + `backend/updater.py` (wheels pur-Python `yt-dlp` et `yt-dlp-ejs` vérifiées SHA-256, protection anti *path traversal*, remplacement atomique dans `%APPDATA%\WebAspi\py_overrides\`).
-- **Guide d'installation PDF** : `GUIDE_INSTALLATION_WebAspi_v1.0.0.pdf` (1 page A4, thème sombre néon `WEB-ASPI`, généré via Edge headless, présent dans `installer/`).
-- **Tests & validation** :
-  - `scripts/pre_release_audit.py` : **49/49 tests pytest OK** (inclut `tests/test_icon_animation.py`, `tests/test_packaging_and_overrides.py` et le vrai téléchargement YouTube découpé MP3 + pochette).
-  - Test réel de `dist\WebAspi\WebAspi.exe --headless` avec `PATH` nettoyé (`C:\Windows\System32;C:\Windows`, sans `.venv`) : `/api/health` (`1.0.1`), `/api/bootstrap` (`ffmpeg` embarqué + `yt-dlp 2026.12.12`).
-- **GitHub & Release** : Release publique `v1.0.1` sur https://github.com/goulvant/WebAspi/releases/tag/v1.0.1 avec `WebAspi-Setup-1.0.1.exe` et `GUIDE_INSTALLATION_WebAspi_v1.0.0.pdf`.
+- **Installateur & artefacts** : **`dist/WebAspi-Setup-1.0.2.exe`** (Inno Setup 6.7.3, `PrivilegesRequired=lowest`, installation dans `%LOCALAPPDATA%\Programs\WebAspi`, **sans droits admin**), accompagné de `sbom.cdx.json` (CycloneDX 1.5), `GUIDE_INSTALLATION_WebAspi_v1.0.0.pdf` et `SHA256SUMS.txt`.
+- **Sécurité & Supply Chain (`v1.0.2`)** :
+  - `WA-01` à `WA-15` corrigés et couverts par `tests/test_security_audit_regressions.py`.
+  - Dépendances verrouillées avec empreintes SHA-256 dans `requirements.lock` (`pip install --require-hashes --only-binary=:all: -r requirements.lock`).
+  - Workflow CI GitHub Actions `.github/workflows/security-ci.yml` (actions épinglées par SHA, `node --check`, Bandit SAST, `pip-audit`, `pytest`).
+  - Historique Git public nettoyé de toute référence personnelle (chemins locaux + email noreply GitHub).
+- **GitHub & Release** : Release publique `v1.0.2` sur https://github.com/goulvant/WebAspi/releases/tag/v1.0.2.
 
 Points encore ouverts (optionnels) :
-- Test utilisateur final de l'installateur `WebAspi-Setup-1.0.1.exe` en conditions réelles (SmartScreen, WebView2, extension Chrome/Edge, animation visuelle pendant un vrai téléchargement).
+- Après mise à jour vers `v1.0.2`, cliquer une fois sur **Actualiser (⟳)** dans `chrome://extensions` pour activer le handshake HMAC mutuel.
 - Ajouter un fichier `LICENSE` (ex. MIT) si souhaité.
 - Publication éventuelle sur le Chrome Web Store (compte développeur + politique de confidentialité).
 
@@ -108,9 +113,10 @@ Commandes (PowerShell 5.1 : pas de `&&`, utiliser `;`) :
 ```powershell
 cd C:\Projets\WebAspi
 .\launch_webaspi.bat                                         # lancer l'appli
-.\.venv\Scripts\python.exe scripts\pre_release_audit.py      # audit + 49 tests (dont un vrai téléchargement YouTube de 6 s)
+.\.venv\Scripts\python.exe scripts\pre_release_audit.py      # audit sécurité (Bandit + pip-audit + hygiène) + tests pytest
 .\.venv\Scripts\python.exe assets\generate_assets.py         # régénère icônes, titres et WebP animés depuis assets/source
-.\.venv\Scripts\python.exe build_exe.py                      # build PyInstaller --onedir + installateur Inno Setup WebAspi-Setup-1.0.1.exe
+.\.venv\Scripts\python.exe scripts\generate_lock_and_sbom.py # régénère requirements.lock (SHA-256) et sbom.cdx.json
+.\.venv\Scripts\python.exe build_exe.py                      # build PyInstaller --onedir + installateur WebAspi-Setup-1.0.2.exe + SHA256SUMS.txt
 ```
 
 Toujours utiliser `.\.venv\Scripts\python.exe` (jamais `python` seul). Après modification de l'extension : recharger dans `chrome://extensions` pour **chaque** profil, puis relancer WebAspi (icône System Tray, **Quitter**).

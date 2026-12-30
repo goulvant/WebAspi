@@ -14,13 +14,14 @@ from backend.downloader import DownloadManager, resolve_unique_stem, sanitize_fi
 from backend.ephemeral import EphemeralMemoryStore
 from backend.server import create_app
 from backend.storage import Storage
+from tests.conftest import TEST_BASE_URL
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_cors_rejects_untrusted_origin(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "cors.db", token_path=tmp_path / "tok.txt")
-    with TestClient(app) as client:
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
         resp = client.options(
             "/api/health",
             headers={
@@ -110,7 +111,7 @@ def test_branding_assets_and_static_serving(tmp_path: Path) -> None:
     assert ico_path.exists() and ico_path.stat().st_size > 10_000
 
     app = create_app(db_path=tmp_path / "brand.db", token_path=tmp_path / "tok.txt")
-    with TestClient(app) as client:
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
         assert client.get("/static/assets/logo.png").status_code == 200
         assert client.get("/static/assets/title.png").status_code == 200
 

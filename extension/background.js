@@ -10,6 +10,8 @@ const DRM_HINT_RE = /(widevine|playready|fairplay|drm\/license|getlicense|pssh|s
 
 const tabStreams = new Map();
 let ws = null;
+let wsAuthenticated = false;
+let lastReconnectToken = "";
 let isConnecting = false;
 let wsState = "disconnected"; // disconnected | connecting | connected | auth_error
 let wsError = "";
@@ -312,6 +314,51 @@ function detachAndCloseSocket(sock) {
   try { sock.close(); } catch {}
 }
 
+function bytesToHex(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function generateNonceHex(byteLen = 32) {
+  const buf = new Uint8Array(byteLen);
+  crypto.getRandomValues(buf);
+  return bytesToHex(buf);
+}
+
+async function computeHmacSha256Hex(secretStr, messageStr) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secretStr),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(messageStr));
+  return bytesToHex(new Uint8Array(sig));
+}
+
+function constantTimeEqualHex(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const la = a.toLowerCase();
+  const lb = b.toLowerCase();
+  if (la.length !== lb.length || la.length === 0) return false;
+  let diff = 0;
+  for (let i = 0; i < la.length; i++) {
+    diff |= la.charCodeAt(i) ^ lb.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function hostMatchesDomain(host, domain) {
+  const h = String(host || "").toLowerCase().replace(/\.$/, "");
+  const d = String(domain || "").toLowerCase().replace(/\.$/, "");
+  return Boolean(h && d && (h === d || h.endsWith(`.${d}`)));
+}
+
 async function isBridgeReachable() {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 1500);
@@ -330,6 +377,7 @@ async function isBridgeReachable() {
 
 async function connectWebSocket(force = false) {
   if (isConnecting && !force) return;
+  if (!force && wsState === "auth_error") return;
   if (!force && ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
@@ -338,6 +386,7 @@ async function connectWebSocket(force = false) {
     const token = await getStoredToken();
     const identity = await getOrCreateClientIdentity();
     if (!token) {
+      wsAuthenticated = false;
       wsState = "auth_error";
       wsError = "Jeton d'appairage manquant.";
       detachAndCloseSocket(ws);
@@ -346,6 +395,7 @@ async function connectWebSocket(force = false) {
     }
 
     if (force) {
+      wsAuthenticated = false;
       detachAndCloseSocket(ws);
       ws = null;
     } else if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
@@ -354,6 +404,7 @@ async function connectWebSocket(force = false) {
 
     // Avoid Chrome logging noisy WS ERR_CONNECTION_REFUSED when WebAspi is closed
     if (!(await isBridgeReachable())) {
+      wsAuthenticated = false;
       wsState = "disconnected";
       wsError = "WebAspi fermé ou hors ligne.";
       scheduleReconnect(false);
@@ -366,8 +417,11 @@ async function connectWebSocket(force = false) {
     detachAndCloseSocket(ws);
     ws = null;
 
+    wsAuthenticated = false;
     wsState = "connecting";
     wsError = "";
+    const clientNonce = generateNonceHex(32);
+    let serverVerified = false;
     let socket = null;
     try {
       socket = new WebSocket(WS_URL);
@@ -379,20 +433,15 @@ async function connectWebSocket(force = false) {
       return;
     }
 
+    // Step 1: Send ONLY a fresh random nonce (pairing token NEVER leaves the extension)
     socket.onopen = () => {
       if (ws !== socket) return;
       try {
         if (socket.readyState === WebSocket.OPEN) {
           socket.send(
             JSON.stringify({
-              type: "auth",
-              token,
-              info: {
-                client_id: identity.clientId,
-                profile_name: identity.profileName,
-                browser: navigator.userAgent.includes("Edg/") ? "Edge" : "Chrome",
-                version: api.runtime.getManifest().version,
-              },
+              type: "hello",
+              client_nonce: clientNonce,
             })
           );
         }
@@ -411,9 +460,76 @@ async function connectWebSocket(force = false) {
       }
       if (!msg || !msg.type) return;
 
+      // Step 2: Verify server HMAC-SHA256 proof BEFORE sending any client proof or trusting RPCs
+      if (msg.type === "challenge" && !serverVerified) {
+        const serverNonce = typeof msg.server_nonce === "string" ? msg.server_nonce.trim() : "";
+        const serverProof = typeof msg.server_proof === "string" ? msg.server_proof.trim() : "";
+        if (!serverNonce || !serverProof) {
+          wsAuthenticated = false;
+          wsState = "auth_error";
+          wsError = "Serveur local non authentifié (défi HMAC manquant).";
+          detachAndCloseSocket(socket);
+          ws = null;
+          return;
+        }
+        try {
+          const expectedServerProof = await computeHmacSha256Hex(
+            token,
+            `webaspi-server-v1|${clientNonce}|${serverNonce}`
+          );
+          if (!constantTimeEqualHex(serverProof, expectedServerProof)) {
+            wsAuthenticated = false;
+            wsState = "auth_error";
+            wsError = "Serveur local non authentifié (jeton différent ou port 47891 occupé).";
+            detachAndCloseSocket(socket);
+            ws = null;
+            return;
+          }
+          serverVerified = true;
+          const clientProof = await computeHmacSha256Hex(
+            token,
+            `webaspi-client-v1|${clientNonce}|${serverNonce}|${identity.clientId}`
+          );
+          if (ws === socket && socket.readyState === WebSocket.OPEN) {
+            socket.send(
+              JSON.stringify({
+                type: "auth_response",
+                client_proof: clientProof,
+                reconnect_token: lastReconnectToken || undefined,
+                info: {
+                  client_id: identity.clientId,
+                  profile_name: identity.profileName,
+                  browser: navigator.userAgent.includes("Edg/") ? "Edge" : "Chrome",
+                  version: api.runtime.getManifest().version,
+                },
+              })
+            );
+          }
+        } catch {
+          wsAuthenticated = false;
+          wsState = "auth_error";
+          wsError = "Erreur cryptographique lors de l'authentification.";
+          detachAndCloseSocket(socket);
+          ws = null;
+        }
+        return;
+      }
+
       if (msg.type === "auth_ok") {
+        if (!serverVerified) {
+          wsAuthenticated = false;
+          wsState = "auth_error";
+          wsError = "Serveur local non authentifié (auth_ok reçu sans preuve HMAC).";
+          detachAndCloseSocket(socket);
+          ws = null;
+          return;
+        }
+        wsAuthenticated = true;
         wsState = "connected";
         wsError = "";
+        if (typeof msg.reconnect_token === "string") {
+          lastReconnectToken = msg.reconnect_token;
+        }
         reconnectDelay = 1500;
         stopHeartbeat();
         heartbeatTimer = setInterval(() => {
@@ -427,18 +543,23 @@ async function connectWebSocket(force = false) {
       }
 
       if (msg.type === "auth_error") {
+        wsAuthenticated = false;
         wsState = "auth_error";
         wsError = msg.error || "Jeton refusé par WebAspi.";
         return;
       }
 
       if (msg.type === "rpc_request") {
+        if (!serverVerified || !wsAuthenticated || wsState !== "connected") {
+          return;
+        }
         handleRpcRequest(msg);
       }
     };
 
     socket.onerror = () => {
       if (ws !== socket) return;
+      wsAuthenticated = false;
       if (wsState !== "auth_error") {
         wsState = "disconnected";
         wsError = "WebAspi injoignable.";
@@ -448,10 +569,12 @@ async function connectWebSocket(force = false) {
     socket.onclose = (ev) => {
       if (ws !== socket) return;
       stopHeartbeat();
+      wsAuthenticated = false;
       ws = null;
-      if (ev && ev.code === 4003) {
+      if (ev && (ev.code === 4003 || ev.code === 4009)) {
+        lastReconnectToken = "";
         wsState = "auth_error";
-        wsError = "Jeton refusé par WebAspi.";
+        wsError = ev.code === 4009 ? "Profil déjà connecté." : "Jeton refusé ou révoqué par WebAspi.";
         return;
       }
       if (wsState !== "auth_error") {
@@ -504,34 +627,28 @@ async function getCookiesForUrl(rawUrl) {
     }
   };
   try {
+    // Only collect cookies strictly applicable to rawUrl (no public-suffix widening)
     push(await api.cookies.getAll({ url: rawUrl }));
     const host = new URL(rawUrl).hostname.toLowerCase();
-    const parts = host.split(".");
-    if (parts.length >= 2) {
-      const rootDomain = parts.slice(-2).join(".");
-      push(await api.cookies.getAll({ domain: rootDomain }));
-    }
-    // Companion domains for short/redirect links
-    if (host.includes("fb.watch") || host.includes("facebook.com")) {
+    // Companion domains matched strictly by exact host or dot-boundary suffix (never .includes())
+    if (hostMatchesDomain(host, "fb.watch") || hostMatchesDomain(host, "facebook.com")) {
       push(await api.cookies.getAll({ domain: "facebook.com" }));
-    }
-    if (host.includes("instagr.am") || host.includes("instagram.com")) {
+    } else if (hostMatchesDomain(host, "instagr.am") || hostMatchesDomain(host, "instagram.com")) {
       push(await api.cookies.getAll({ domain: "instagram.com" }));
-    }
-    if (host.includes("youtu.be") || host.includes("youtube.com")) {
+    } else if (
+      hostMatchesDomain(host, "youtu.be") ||
+      hostMatchesDomain(host, "youtube.com") ||
+      hostMatchesDomain(host, "youtube-nocookie.com")
+    ) {
       push(await api.cookies.getAll({ domain: "youtube.com" }));
-    }
-    if (host.includes("dai.ly") || host.includes("dailymotion.com")) {
+    } else if (hostMatchesDomain(host, "dai.ly") || hostMatchesDomain(host, "dailymotion.com")) {
       push(await api.cookies.getAll({ domain: "dailymotion.com" }));
-    }
-    if (host.includes("redd.it") || host.includes("reddit.com")) {
+    } else if (hostMatchesDomain(host, "redd.it") || hostMatchesDomain(host, "v.redd.it") || hostMatchesDomain(host, "reddit.com")) {
       push(await api.cookies.getAll({ domain: "reddit.com" }));
-    }
-    if (host === "x.com" || host.endsWith(".x.com") || host.includes("twitter.com")) {
+    } else if (hostMatchesDomain(host, "x.com") || hostMatchesDomain(host, "twitter.com") || hostMatchesDomain(host, "t.co")) {
       push(await api.cookies.getAll({ domain: "x.com" }));
       push(await api.cookies.getAll({ domain: "twitter.com" }));
-    }
-    if (host.includes("tiktok.com")) {
+    } else if (hostMatchesDomain(host, "tiktok.com")) {
       push(await api.cookies.getAll({ domain: "tiktok.com" }));
     }
   } catch {

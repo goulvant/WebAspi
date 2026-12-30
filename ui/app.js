@@ -1,7 +1,8 @@
-/* Extract ephemeral UI session key from URL and clean address bar immediately */
-const urlParams = new URLSearchParams(window.location.search);
-const UI_KEY = urlParams.get("ui_key") || "";
-if (UI_KEY) {
+/* Extract single-use boot ticket from URL fragment (never sent over HTTP) and clean address bar immediately */
+const hashParams = new URLSearchParams(window.location.hash ? window.location.hash.slice(1) : "");
+const BOOT_TICKET = hashParams.get("boot") || "";
+let UI_CSRF_TOKEN = "";
+if (BOOT_TICKET) {
   history.replaceState({}, document.title, window.location.pathname);
 }
 
@@ -232,12 +233,27 @@ function statusLabel(status) {
   }[status] || status;
 }
 
+async function establishUiSession() {
+  const res = await fetch("/api/auth/ui-session", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ticket: BOOT_TICKET || null }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.csrf_token) {
+    throw new Error(data.detail || "Impossible d'ouvrir la session UI locale.");
+  }
+  UI_CSRF_TOKEN = data.csrf_token;
+}
+
 async function api(path, options = {}) {
   const res = await fetch(path, {
     ...options,
+    credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
-      "X-WebAspi-UI-Key": UI_KEY,
+      "X-WebAspi-CSRF": UI_CSRF_TOKEN,
       ...(options.headers || {}),
     },
   });
@@ -1313,7 +1329,7 @@ async function bootstrap() {
 }
 
 function connectWs() {
-  const ws = new WebSocket(`ws://${location.host}/ws/ui?ui_key=${encodeURIComponent(UI_KEY)}`);
+  const ws = new WebSocket(`ws://${location.host}/ws/ui`);
   appState.ws = ws;
   ws.onmessage = async (ev) => {
     let msg = null;
@@ -1815,4 +1831,7 @@ async function openFolderPicker(initialPath) {
 }
 
 wireEvents();
-bootstrap().then(connectWs).catch((err) => toast(err.message, "error"));
+establishUiSession()
+  .then(bootstrap)
+  .then(connectWs)
+  .catch((err) => toast(err.message, "error"));

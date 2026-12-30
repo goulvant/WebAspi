@@ -26,7 +26,7 @@ Logiciel Windows + extension Chrome / Edge.</p>
 
 Prérequis : Windows 10/11 (aucune installation de Python, FFmpeg ou Deno nécessaire).
 
-1. Télécharge et lance **`WebAspi-Setup-1.0.1.exe`**.
+1. Télécharge et lance **`WebAspi-Setup-1.0.2.exe`**.
    - **Note Windows SmartScreen** : le logiciel n'ayant pas de certificat de signature payant, Windows peut afficher « Windows a protégé votre ordinateur ». Clique sur **Informations complémentaires** → **Exécuter quand même**.
    - L'installation se fait dans ton profil utilisateur (`%LOCALAPPDATA%\Programs\WebAspi`) : **aucun droit administrateur n'est requis**.
 2. Lance **WebAspi** depuis le raccourci Bureau ou le Menu Démarrer.

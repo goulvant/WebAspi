@@ -9,15 +9,16 @@ from fastapi.testclient import TestClient
 
 from backend.ephemeral import EphemeralMemoryStore, build_cookiefile_buffer, cookies_to_netscape
 from backend.server import create_app
+from tests.conftest import TEST_BASE_URL
 
 
 def test_api_rejects_unauthenticated_requests(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "test.db", token_path=tmp_path / "token.txt")
-    with TestClient(app) as client:
-        # Public minimal health check works
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
+        # Public minimal health check works (without exposing version)
         health = client.get("/api/health")
         assert health.status_code == 200
-        assert health.json()["ok"] is True
+        assert health.json() == {"ok": True}
 
         # Protected routes reject missing credentials
         for path in ("/api/bootstrap", "/api/settings", "/api/downloads", "/api/pairing/token"):
@@ -28,10 +29,10 @@ def test_api_rejects_unauthenticated_requests(tmp_path: Path) -> None:
         resp_bad = client.get("/api/bootstrap", headers={"X-WebAspi-Token": "wrong-token"})
         assert resp_bad.status_code == 403
 
-        # Valid extension token accepted
+        # Extension pairing token MUST be rejected on UI/admin endpoints (least privilege, WA-05)
         ext_token = app.state.security.pairing_token
         resp_ext = client.get("/api/bootstrap", headers={"X-WebAspi-Token": ext_token})
-        assert resp_ext.status_code == 200
+        assert resp_ext.status_code == 403
 
         # Valid UI session key accepted
         ui_key = app.state.security.ui_session_key
@@ -41,19 +42,19 @@ def test_api_rejects_unauthenticated_requests(tmp_path: Path) -> None:
 
 def test_token_rotation_invalidates_old_token(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "test.db", token_path=tmp_path / "token.txt")
-    with TestClient(app) as client:
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
         old_token = app.state.security.pairing_token
         ui_key = app.state.security.ui_session_key
 
-        assert client.get("/api/settings", headers={"X-WebAspi-Token": old_token}).status_code == 200
+        assert app.state.security.verify_extension_token(old_token) is True
 
         rot = client.post("/api/pairing/rotate", headers={"X-WebAspi-UI-Key": ui_key})
         assert rot.status_code == 200
         new_token = rot.json()["token"]
         assert new_token != old_token
 
-        assert client.get("/api/settings", headers={"X-WebAspi-Token": old_token}).status_code == 403
-        assert client.get("/api/settings", headers={"X-WebAspi-Token": new_token}).status_code == 200
+        assert app.state.security.verify_extension_token(old_token) is False
+        assert app.state.security.verify_extension_token(new_token) is True
 
 
 def test_ephemeral_cookies_in_ram_work_with_ytdlp() -> None:

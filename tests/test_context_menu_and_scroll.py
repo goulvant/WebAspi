@@ -9,11 +9,12 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from backend.server import create_app
+from tests.conftest import TEST_BASE_URL, WS_HEADERS, authenticate_extension_ws
 
 
 def test_context_menu_quick_download_uses_default_preset_and_ram_cookies(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "ctx.db", token_path=tmp_path / "tok.txt")
-    with TestClient(app) as client:
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
         headers = {"X-WebAspi-UI-Key": app.state.security.ui_session_key}
         token = app.state.security.pairing_token
 
@@ -31,15 +32,12 @@ def test_context_menu_quick_download_uses_default_preset_and_ram_cookies(tmp_pat
             enqueued_cookies.append(app.state.ephemeral.get_job_cookies(dl_id))
 
         with patch.object(app.state.manager, "_run_download", side_effect=fake_run):
-            with client.websocket_connect("/ws/extension") as ws:
-                ws.send_json(
-                    {
-                        "type": "auth",
-                        "token": token,
-                        "info": {"client_id": "prof_a", "profile_name": "Perso", "browser": "Chrome"},
-                    }
+            with client.websocket_connect("/ws/extension", headers=WS_HEADERS) as ws:
+                authenticate_extension_ws(
+                    ws,
+                    token,
+                    info={"client_id": "prof_a", "profile_name": "Perso", "browser": "Chrome"},
                 )
-                assert ws.receive_json()["type"] == "auth_ok"
                 ws.send_json(
                     {
                         "type": "context_menu_action",
@@ -85,22 +83,19 @@ def test_context_menu_open_modal_brings_window_to_front(tmp_path: Path) -> None:
         "subtitles": [],
     }
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
         token = app.state.security.pairing_token
         ui_key = app.state.security.ui_session_key
 
         with patch("backend.server.analyze_target", return_value=fake_result):
-            with client.websocket_connect(f"/ws/ui?ui_key={ui_key}") as ui_ws:
+            with client.websocket_connect("/ws/ui", headers={**WS_HEADERS, "X-WebAspi-UI-Key": ui_key}) as ui_ws:
                 assert ui_ws.receive_json()["type"] == "hello"
-                with client.websocket_connect("/ws/extension") as ext_ws:
-                    ext_ws.send_json(
-                        {
-                            "type": "auth",
-                            "token": token,
-                            "info": {"client_id": "prof_b", "browser": "Chrome"},
-                        }
+                with client.websocket_connect("/ws/extension", headers=WS_HEADERS) as ext_ws:
+                    authenticate_extension_ws(
+                        ext_ws,
+                        token,
+                        info={"client_id": "prof_b", "browser": "Chrome"},
                     )
-                    assert ext_ws.receive_json()["type"] == "auth_ok"
                     ext_ws.send_json(
                         {
                             "type": "context_menu_action",
@@ -130,7 +125,7 @@ def test_context_menu_open_modal_brings_window_to_front(tmp_path: Path) -> None:
 
 def test_remote_scroll_chains_scroll_and_capture(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "scroll.db", token_path=tmp_path / "tok.txt")
-    with TestClient(app) as client:
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
         headers = {"X-WebAspi-UI-Key": app.state.security.ui_session_key}
         token = app.state.security.pairing_token
         ready = threading.Event()
@@ -138,15 +133,12 @@ def test_remote_scroll_chains_scroll_and_capture(tmp_path: Path) -> None:
         rpc_log: list[tuple[str, str | None]] = []
 
         def mock_ext() -> None:
-            with client.websocket_connect("/ws/extension") as ws:
-                ws.send_json(
-                    {
-                        "type": "auth",
-                        "token": token,
-                        "info": {"client_id": "prof_s", "browser": "Chrome"},
-                    }
+            with client.websocket_connect("/ws/extension", headers=WS_HEADERS) as ws:
+                authenticate_extension_ws(
+                    ws,
+                    token,
+                    info={"client_id": "prof_s", "browser": "Chrome"},
                 )
-                assert ws.receive_json()["type"] == "auth_ok"
                 ready.set()
                 for _ in range(6):  # 3 scrolls * (scroll_tab + capture_tab)
                     msg = ws.receive_json()

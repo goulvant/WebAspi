@@ -9,12 +9,13 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from backend.server import create_app
+from tests.conftest import TEST_BASE_URL, WS_HEADERS, authenticate_extension_ws
 
 
 def test_extension_ws_rejects_bad_token(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "test.db", token_path=tmp_path / "token.txt")
-    with TestClient(app) as client:
-        with client.websocket_connect("/ws/extension") as ws:
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
+        with client.websocket_connect("/ws/extension", headers=WS_HEADERS) as ws:
             ws.send_json({"type": "auth", "token": "invalid-token"})
             err = ws.receive_json()
             assert err["type"] == "auth_error"
@@ -22,7 +23,7 @@ def test_extension_ws_rejects_bad_token(tmp_path: Path) -> None:
 
 def test_extension_rpc_tabs_capture_and_resolve(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "test.db", token_path=tmp_path / "token.txt")
-    with TestClient(app) as client:
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
         token = app.state.security.pairing_token
         ui_key = app.state.security.ui_session_key
         headers = {"X-WebAspi-UI-Key": ui_key}
@@ -30,10 +31,8 @@ def test_extension_rpc_tabs_capture_and_resolve(tmp_path: Path) -> None:
         ext_ready = threading.Event()
 
         def mock_extension_loop() -> None:
-            with client.websocket_connect("/ws/extension") as ws:
-                ws.send_json({"type": "auth", "token": token, "info": {"browser": "Chrome"}})
-                auth = ws.receive_json()
-                assert auth["type"] == "auth_ok"
+            with client.websocket_connect("/ws/extension", headers=WS_HEADERS) as ws:
+                authenticate_extension_ws(ws, token, info={"client_id": "rpc_prof_1", "browser": "Chrome"})
                 ext_ready.set()
 
                 for _ in range(3):

@@ -14,6 +14,26 @@ from .ephemeral import EphemeralMemoryStore
 
 SCHEMA_VERSION = 2
 
+_ALLOWED_DOWNLOAD_UPDATE_COLS = frozenset(
+    {
+        "title",
+        "status",
+        "progress",
+        "speed_bps",
+        "eta_seconds",
+        "downloaded_bytes",
+        "total_bytes",
+        "file_path",
+        "error",
+        "thumbnail",
+        "completed_at",
+        "embed_metadata",
+        "clip_start",
+        "clip_end",
+        "updated_at",
+    }
+)
+
 
 class Storage:
     def __init__(
@@ -30,6 +50,7 @@ class Storage:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA secure_delete = ON")
         return conn
 
     def _init_db(self) -> None:
@@ -214,11 +235,14 @@ class Storage:
 
         if "embed_metadata" in fields:
             fields["embed_metadata"] = 1 if fields["embed_metadata"] else 0
+        fields = {k: v for k, v in fields.items() if k in _ALLOWED_DOWNLOAD_UPDATE_COLS}
+        if not fields:
+            return self.get_download(dl_id)
         fields["updated_at"] = time.time()
         cols = ", ".join(f"{k} = ?" for k in fields)
         vals = list(fields.values()) + [dl_id]
         with self._lock, self._connect() as conn:
-            conn.execute(f"UPDATE downloads SET {cols} WHERE id = ?", vals)
+            conn.execute(f"UPDATE downloads SET {cols} WHERE id = ?", vals)  # nosec B608 - cols filtered by _ALLOWED_DOWNLOAD_UPDATE_COLS
             conn.commit()
         return self.get_download(dl_id)
 
@@ -274,6 +298,7 @@ class Storage:
             # VACUUM must run outside an active transaction
             vac_conn = sqlite3.connect(self.db_path, isolation_level=None)
             try:
+                vac_conn.execute("PRAGMA secure_delete = ON")
                 vac_conn.execute("VACUUM")
             finally:
                 vac_conn.close()

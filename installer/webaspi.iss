@@ -1,5 +1,5 @@
 #define MyAppName "WebAspi"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.0.2"
 #define MyAppPublisher "WebAspi"
 #define MyAppURL "https://github.com/goulvant/WebAspi"
 #define MyAppExeName "WebAspi.exe"
@@ -27,7 +27,7 @@ WizardStyle=modern
 AppMutex=Local\WebAspiDesktopMutex
 CloseApplications=yes
 DisableProgramGroupPage=yes
-VersionInfoVersion=1.0.1.0
+VersionInfoVersion=1.0.2.0
 VersionInfoProductName={#MyAppName}
 VersionInfoProductVersion={#MyAppVersion}
 VersionInfoCompany={#MyAppPublisher}

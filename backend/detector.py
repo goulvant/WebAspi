@@ -6,12 +6,18 @@ from html import unescape
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, parse_qs, urljoin, urlparse, urlunparse
 
-import requests
 import yt_dlp
 from yt_dlp.utils import DownloadError
 
 from .config import get_ytdlp_js_opts
 from .ephemeral import build_cookiefile_buffer
+from .net_safety import (
+    SSRFBlockedError,
+    assert_public_http_url,
+    assert_safe_url_syntax,
+    install_ytdlp_ssrf_guard,
+    safe_http_get,
+)
 
 DRM_MARKERS = (
     "com.widevine",
@@ -39,12 +45,10 @@ DEFAULT_UA = (
 
 
 def is_valid_http_url(url: str | None) -> bool:
-    if not url or not isinstance(url, str):
-        return False
     try:
-        parsed = urlparse(url.strip())
-        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
-    except Exception:
+        assert_safe_url_syntax(url)
+        return True
+    except SSRFBlockedError:
         return False
 
 
@@ -127,7 +131,7 @@ def _check_manifest_drm(url: str, headers: dict[str, str]) -> bool:
     if ".m3u8" not in lower and ".mpd" not in lower:
         return False
     try:
-        resp = requests.get(url, headers=headers, timeout=6, stream=True)
+        resp = safe_http_get(url, headers=headers, timeout=6, stream=True)
         chunk = resp.raw.read(65536, decode_content=True).decode("utf-8", errors="ignore").lower()
         resp.close()
         return any(marker in chunk for marker in DRM_MARKERS)
@@ -335,6 +339,7 @@ def _ytdlp_extract(
     cookies: list[dict[str, Any]] | None,
     flat_playlist: bool = False,
 ) -> dict[str, Any] | None:
+    assert_public_http_url(url, require_dns=True)
     cookie_buf = build_cookiefile_buffer(cookies)
     ydl_opts: dict[str, Any] = {
         "quiet": True,
@@ -351,6 +356,7 @@ def _ytdlp_extract(
         ydl_opts["cookiefile"] = cookie_buf
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        install_ytdlp_ssrf_guard(ydl)
         return ydl.extract_info(url, download=False)
 
 
@@ -395,7 +401,7 @@ def _format_playlist_response(info: dict[str, Any], url: str, page_url: str) -> 
 
 
 def _scan_html_candidates(url: str, headers: dict[str, str]) -> list[dict[str, Any]]:
-    resp = requests.get(url, headers=headers, timeout=10)
+    resp = safe_http_get(url, headers=headers, timeout=10)
     resp.raise_for_status()
     html = resp.text[:400_000]
     seen: set[str] = set()
@@ -509,16 +515,7 @@ def normalize_social_url(
         return cleaned, img_index
 
     try:
-        sess = requests.Session()
-        if cookies:
-            for c in cookies:
-                name = str(c.get("name") or "").strip()
-                value = str(c.get("value") or "")
-                domain = str(c.get("domain") or "").strip()
-                path = str(c.get("path") or "/")
-                if name and domain:
-                    sess.cookies.set(name, value, domain=domain, path=path)
-        resp = sess.get(cleaned, headers=headers or {}, allow_redirects=True, stream=True, timeout=8)
+        resp = safe_http_get(cleaned, headers=headers or {}, cookies=cookies, stream=True, timeout=8)
         final_url = resp.url or cleaned
         if _is_fb_share_redirect(final_url):
             chunk = resp.raw.read(32768, decode_content=True).decode("utf-8", errors="ignore")

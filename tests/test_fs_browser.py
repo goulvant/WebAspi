@@ -6,11 +6,12 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from backend.server import create_app
+from tests.conftest import TEST_BASE_URL
 
 
 def test_fs_endpoints_require_authentication(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "fs.db", token_path=tmp_path / "tok.txt")
-    with TestClient(app) as client:
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
         assert client.get("/api/fs/roots").status_code == 403
         assert client.get(f"/api/fs/list?path={tmp_path}").status_code == 403
         assert client.post("/api/fs/mkdir", json={"parent_path": str(tmp_path), "name": "Test"}).status_code == 403
@@ -22,7 +23,7 @@ def test_fs_roots_and_directory_listing(tmp_path: Path) -> None:
     (tmp_path / "file.txt").write_text("ignore me", encoding="utf-8")
 
     app = create_app(db_path=tmp_path / "fs.db", token_path=tmp_path / "tok.txt")
-    with TestClient(app) as client:
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
         headers = {"X-WebAspi-UI-Key": app.state.security.ui_session_key}
 
         roots = client.get("/api/fs/roots", headers=headers)
@@ -42,7 +43,7 @@ def test_fs_roots_and_directory_listing(tmp_path: Path) -> None:
 
 def test_fs_mkdir_creates_subfolder_and_blocks_traversal(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "fs.db", token_path=tmp_path / "tok.txt")
-    with TestClient(app) as client:
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
         headers = {"X-WebAspi-UI-Key": app.state.security.ui_session_key}
 
         ok = client.post(

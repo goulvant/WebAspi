@@ -9,8 +9,80 @@ import string
 from pathlib import Path
 from typing import Any
 
+from .config import get_data_dir
+
 _ILLEGAL_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WIN_RESERVED_RE = re.compile(r"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])$", re.IGNORECASE)
 _SKIP_NAMES = {"System Volume Information", "$RECYCLE.BIN", "$Recycle.Bin", "Recovery"}
+
+
+def _is_unc_path(raw: str) -> bool:
+    s = raw.strip()
+    if s.startswith("\\\\") or s.startswith("//"):
+        return True
+    low = s.lower()
+    return low.startswith("\\\\?\\unc\\") or low.startswith("//?/unc/")
+
+
+def _is_relative_to(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _system_write_blocked_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    if os.name == "nt":
+        for env_key in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+            val = os.environ.get(env_key)
+            if val:
+                try:
+                    dirs.append(Path(val).resolve())
+                except OSError:
+                    pass
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            dirs.append((Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup").resolve())
+        programdata = os.environ.get("ProgramData")
+        if programdata:
+            dirs.append((Path(programdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup").resolve())
+    return dirs
+
+
+def assert_allowed_browse_or_output_path(raw_path: str | Path, *, for_write: bool = False) -> Path:
+    """Validate that a folder path is local, non-UNC, outside WebAspi internals, and safe to write."""
+    raw = str(raw_path or "").strip()
+    if not raw:
+        raise ValueError("Chemin de dossier manquant.")
+    if _is_unc_path(raw):
+        raise PermissionError("Les chemins réseau UNC ne sont pas autorisés.")
+
+    try:
+        resolved = Path(raw).expanduser().resolve()
+    except OSError as exc:
+        raise ValueError(f"Chemin invalide : {raw}") from exc
+
+    if _is_unc_path(str(resolved)):
+        raise PermissionError("Les chemins réseau UNC ne sont pas autorisés.")
+
+    # Never expose or write into WebAspi's internal %APPDATA%\WebAspi (token, DB, py_overrides)
+    try:
+        app_data_dir = get_data_dir().resolve()
+        if _is_relative_to(resolved, app_data_dir):
+            raise PermissionError("Accès interdit au dossier interne de configuration WebAspi.")
+    except PermissionError:
+        raise
+    except OSError:
+        pass
+
+    if for_write:
+        for blocked in _system_write_blocked_dirs():
+            if _is_relative_to(resolved, blocked):
+                raise PermissionError("Impossible d'écrire dans ce dossier système Windows.")
+
+    return resolved
 
 
 def _disk_usage_safe(path: Path) -> tuple[int | None, int | None]:
@@ -96,16 +168,11 @@ def _build_breadcrumbs(target: Path) -> list[dict[str, str]]:
 
 
 def list_directory(raw_path: str | None = None) -> dict[str, Any]:
-    """List subdirectories safely, skipping protected Windows junctions/system folders."""
+    """List subdirectories safely, skipping UNC paths, internal app data, and protected junctions."""
     if raw_path and raw_path.strip():
-        target = Path(raw_path.strip()).expanduser()
+        target = assert_allowed_browse_or_output_path(raw_path.strip(), for_write=False)
     else:
-        target = Path.home()
-
-    try:
-        target = target.resolve()
-    except OSError:
-        raise ValueError(f"Chemin invalide : {raw_path}")
+        target = Path.home().resolve()
 
     while not target.exists() and target.parent != target:
         target = target.parent
@@ -146,10 +213,8 @@ def list_directory(raw_path: str | None = None) -> dict[str, Any]:
 
 
 def create_subdirectory(parent_path: str, name: str) -> dict[str, Any]:
-    """Create a single direct child directory safely (blocks traversal and illegal chars)."""
-    if not parent_path or not str(parent_path).strip():
-        raise ValueError("Dossier parent manquant.")
-    parent = Path(parent_path).expanduser().resolve()
+    """Create a single direct child directory safely (blocks traversal, UNC, system dirs, and reserved names)."""
+    parent = assert_allowed_browse_or_output_path(parent_path, for_write=True)
     if not parent.exists() or not parent.is_dir():
         raise ValueError("Le dossier parent n'existe pas.")
 
@@ -164,7 +229,13 @@ def create_subdirectory(parent_path: str, name: str) -> dict[str, Any]:
     clean_name = raw_name.strip(" .")
     if not clean_name:
         raise ValueError("Nom de dossier invalide.")
+    base_name = clean_name.split(".", 1)[0].rstrip(" .")
+    if _WIN_RESERVED_RE.match(base_name):
+        raise ValueError("Nom de dossier réservé par Windows.")
 
-    target = parent / clean_name
+    target = (parent / clean_name).resolve()
+    if not _is_relative_to(target, parent):
+        raise ValueError("Chemin de destination hors du dossier parent interdit.")
+
     target.mkdir(parents=False, exist_ok=True)
-    return {"ok": True, "path": str(target.resolve()), "name": clean_name}
+    return {"ok": True, "path": str(target), "name": clean_name}

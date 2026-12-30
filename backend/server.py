@@ -7,17 +7,22 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import APP_NAME, APP_VERSION, DB_PATH, EXTENSION_DIR, TOKEN_PATH, UI_DIR, get_ffmpeg_info
 from .detector import analyze_target, is_valid_http_url
 from .downloader import DownloadManager, open_file, open_in_file_manager
 from .ephemeral import EphemeralMemoryStore
-from .fs_browser import create_subdirectory, list_directory, list_roots
+from .fs_browser import (
+    assert_allowed_browse_or_output_path,
+    create_subdirectory,
+    list_directory,
+    list_roots,
+)
 from .presets import (
     DEFAULT_PRESET_ID,
     get_default_preset,
@@ -26,10 +31,10 @@ from .presets import (
     list_all_presets,
     validate_custom_preset,
 )
-from .security import SecurityManager, require_auth
+from .security import SecurityManager, UI_SESSION_COOKIE, is_valid_nonce, require_ui_auth
 from .storage import Storage
 from .updater import check_ytdlp_update, get_ytdlp_version, update_ytdlp
-from .ws_hub import ExtensionNotConnectedError, ExtensionRpcError, WebSocketHub
+from .ws_hub import CLIENT_ID_RE, DuplicateClientIdError, ExtensionNotConnectedError, ExtensionRpcError, WebSocketHub
 
 
 class CaptureRequest(BaseModel):
@@ -108,6 +113,10 @@ class MkdirRequest(BaseModel):
     name: str
 
 
+class UiSessionRequest(BaseModel):
+    ticket: str | None = None
+
+
 class SettingsUpdate(BaseModel):
     download_dir: str | None = None
     organize_by_site: bool | None = None
@@ -142,7 +151,14 @@ def create_app(
             manager.shutdown()
             ephemeral.purge_all()
 
-    app = FastAPI(title=f"{APP_NAME} Local Bridge", version=APP_VERSION, lifespan=lifespan)
+    app = FastAPI(
+        title=f"{APP_NAME} Local Bridge",
+        version=APP_VERSION,
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.state.security = security
     app.state.ephemeral = ephemeral
     app.state.storage = storage
@@ -233,18 +249,61 @@ def create_app(
     ws_hub.set_context_menu_handler(handle_context_menu_action)
 
     app.add_middleware(
-        CORSMiddleware,
-        allow_origin_regex=r"^(chrome-extension://.*|moz-extension://.*|http://127\.0\.0\.1:47891|http://localhost:47891)$",
-        allow_credentials=False,
-        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "X-WebAspi-Token", "X-WebAspi-UI-Key"],
+        TrustedHostMiddleware,
+        allowed_hosts=["127.0.0.1", "127.0.0.1:47891", "localhost", "localhost:47891"],
     )
+
+    _UI_CSP = (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: https: http:; "
+        "connect-src 'self' ws://127.0.0.1:47891 ws://localhost:47891; "
+        "object-src 'none'; "
+        "base-uri 'none'; "
+        "frame-ancestors 'none'"
+    )
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        path = request.url.path
+        if path.startswith("/api/") or path == "/":
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+        if path == "/":
+            response.headers["Content-Security-Policy"] = _UI_CSP
+        return response
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"ok": True, "app": APP_NAME, "version": APP_VERSION}
+        return {"ok": True}
 
-    @app.get("/api/bootstrap", dependencies=[Depends(require_auth)])
+    @app.post("/api/auth/ui-session")
+    def exchange_ui_session(req: UiSessionRequest, request: Request, response: Response) -> dict[str, Any]:
+        if security.is_rate_limited():
+            raise HTTPException(
+                status_code=429,
+                detail="Trop de tentatives d'authentification. Patiente quelques secondes.",
+            )
+        cookie_ok = security.verify_ui_cookie(request.cookies.get(UI_SESSION_COOKIE))
+        ticket_ok = security.consume_ui_boot_ticket(req.ticket) if req.ticket else False
+        if not (cookie_ok or ticket_ok):
+            security.record_auth_failure()
+            raise HTTPException(status_code=403, detail="Ticket de session UI invalide ou expiré.")
+        response.set_cookie(
+            key=UI_SESSION_COOKIE,
+            value=security.ui_cookie_secret,
+            httponly=True,
+            samesite="strict",
+            path="/",
+        )
+        return {"ok": True, "csrf_token": security.ui_csrf_token}
+
+    @app.get("/api/bootstrap", dependencies=[Depends(require_ui_auth)])
     def bootstrap() -> dict[str, Any]:
         settings = storage.get_settings()
         return {
@@ -261,19 +320,22 @@ def create_app(
             "latest_capture": ephemeral.get_capture(),
         }
 
-    # --- Pairing token management ---
-    @app.get("/api/pairing/token", dependencies=[Depends(require_auth)])
+    # --- Pairing token management (UI only) ---
+    @app.get("/api/pairing/token", dependencies=[Depends(require_ui_auth)])
     def get_pairing_token() -> dict[str, Any]:
         return {"token": security.pairing_token}
 
-    @app.post("/api/pairing/rotate", dependencies=[Depends(require_auth)])
+    @app.post("/api/pairing/rotate", dependencies=[Depends(require_ui_auth)])
     async def rotate_pairing_token() -> dict[str, Any]:
         new_token = security.rotate_pairing_token()
-        await ws_hub.broadcast_ui("pairing_rotated", {"ok": True})
-        return {"token": new_token}
+        revoked_ids = await ws_hub.close_all_extensions(code=4003, reason="Pairing token rotated")
+        for cid in revoked_ids:
+            ephemeral.purge_client(cid)
+        await ws_hub.broadcast_ui("pairing_rotated", {"ok": True, "revoked": len(revoked_ids)})
+        return {"token": new_token, "revoked": len(revoked_ids)}
 
     # --- Browser RPC (multi-profile via extension WebSockets) ---
-    @app.get("/api/browser/tabs", dependencies=[Depends(require_auth)])
+    @app.get("/api/browser/tabs", dependencies=[Depends(require_ui_auth)])
     async def browser_tabs() -> dict[str, Any]:
         try:
             tabs = await ws_hub.list_all_tabs(timeout=8.0)
@@ -283,7 +345,7 @@ def create_app(
         except ExtensionRpcError as exc:
             raise HTTPException(status_code=502, detail=str(exc))
 
-    @app.post("/api/browser/capture", dependencies=[Depends(require_auth)])
+    @app.post("/api/browser/capture", dependencies=[Depends(require_ui_auth)])
     async def browser_capture(req: CaptureRequest) -> dict[str, Any]:
         try:
             resolved_client_id, data = await ws_hub.call_extension(
@@ -303,7 +365,7 @@ def create_app(
         stored = ephemeral.get_capture()
         return {"capture": stored}
 
-    @app.post("/api/browser/scroll", dependencies=[Depends(require_auth)])
+    @app.post("/api/browser/scroll", dependencies=[Depends(require_ui_auth)])
     async def browser_scroll(req: ScrollRequest) -> dict[str, Any]:
         direction = str(req.direction or "down").strip().lower()
         if direction not in ("up", "down", "top"):
@@ -338,7 +400,7 @@ def create_app(
         ephemeral.set_capture(data)
         return {"capture": ephemeral.get_capture()}
 
-    @app.post("/api/picker/resolve", dependencies=[Depends(require_auth)])
+    @app.post("/api/picker/resolve", dependencies=[Depends(require_ui_auth)])
     async def picker_resolve(req: PickerResolveRequest) -> dict[str, Any]:
         capture = ephemeral.get_capture() or {}
         client_id = req.client_id or capture.get("client_id") or ws_hub.get_most_recent_client_id() or "default"
@@ -396,7 +458,7 @@ def create_app(
         result["client_id"] = client_id
         return result
 
-    @app.post("/api/picker/playlist", dependencies=[Depends(require_auth)])
+    @app.post("/api/picker/playlist", dependencies=[Depends(require_ui_auth)])
     async def picker_playlist(req: AnalyzeUrlRequest) -> dict[str, Any]:
         capture = ephemeral.get_capture() or {}
         client_id = req.client_id or capture.get("client_id") or ws_hub.get_most_recent_client_id() or "default"
@@ -419,7 +481,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
-    @app.post("/api/analyze/url", dependencies=[Depends(require_auth)])
+    @app.post("/api/analyze/url", dependencies=[Depends(require_ui_auth)])
     async def analyze_url_endpoint(req: AnalyzeUrlRequest) -> dict[str, Any]:
         capture = ephemeral.get_capture() or {}
         client_id = req.client_id or capture.get("client_id") or ws_hub.get_most_recent_client_id() or "default"
@@ -445,11 +507,11 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
 
     # --- Downloads ---
-    @app.get("/api/downloads", dependencies=[Depends(require_auth)])
+    @app.get("/api/downloads", dependencies=[Depends(require_ui_auth)])
     def list_downloads() -> dict[str, Any]:
         return {"items": storage.list_downloads()}
 
-    @app.post("/api/downloads", dependencies=[Depends(require_auth)])
+    @app.post("/api/downloads", dependencies=[Depends(require_ui_auth)])
     def create_download(req: DownloadRequest) -> dict[str, Any]:
         capture = ephemeral.get_capture() or {}
         client_id = req.client_id or capture.get("client_id") or ws_hub.get_most_recent_client_id() or "default"
@@ -482,7 +544,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
-    @app.post("/api/downloads/batch", dependencies=[Depends(require_auth)])
+    @app.post("/api/downloads/batch", dependencies=[Depends(require_ui_auth)])
     def create_batch_downloads(req: BatchDownloadRequest) -> dict[str, Any]:
         created = []
         capture = ephemeral.get_capture() or {}
@@ -519,21 +581,21 @@ def create_app(
                 continue
         return {"items": created, "count": len(created)}
 
-    @app.post("/api/downloads/{dl_id}/cancel", dependencies=[Depends(require_auth)])
+    @app.post("/api/downloads/{dl_id}/cancel", dependencies=[Depends(require_ui_auth)])
     def cancel_download(dl_id: str) -> dict[str, Any]:
         item = manager.cancel(dl_id)
         if not item:
             raise HTTPException(status_code=404, detail="Téléchargement introuvable.")
         return {"item": item}
 
-    @app.post("/api/downloads/{dl_id}/retry", dependencies=[Depends(require_auth)])
+    @app.post("/api/downloads/{dl_id}/retry", dependencies=[Depends(require_ui_auth)])
     def retry_download(dl_id: str) -> dict[str, Any]:
         item = manager.retry(dl_id)
         if not item:
             raise HTTPException(status_code=404, detail="Téléchargement introuvable.")
         return {"item": item}
 
-    @app.delete("/api/downloads/{dl_id}", dependencies=[Depends(require_auth)])
+    @app.delete("/api/downloads/{dl_id}", dependencies=[Depends(require_ui_auth)])
     def delete_download(dl_id: str) -> dict[str, Any]:
         manager.cancel(dl_id)
         ok = storage.delete_download(dl_id)
@@ -542,20 +604,24 @@ def create_app(
             raise HTTPException(status_code=404, detail="Téléchargement introuvable.")
         return {"ok": True}
 
-    @app.post("/api/downloads/clear-history", dependencies=[Depends(require_auth)])
+    @app.post("/api/downloads/clear-history", dependencies=[Depends(require_ui_auth)])
     def clear_history() -> dict[str, Any]:
         removed = storage.clear_finished_history()
         ws_hub.broadcast_ui_sync("downloads_updated", {"items": storage.list_downloads()})
         return {"removed": removed}
 
-    @app.post("/api/downloads/{dl_id}/open", dependencies=[Depends(require_auth)])
+    @app.post("/api/downloads/{dl_id}/open", dependencies=[Depends(require_ui_auth)])
     def open_downloaded(dl_id: str) -> dict[str, Any]:
         item = storage.get_download(dl_id)
-        if not item or not item.get("file_path") or not open_file(item["file_path"]):
-            raise HTTPException(status_code=404, detail="Fichier introuvable sur le disque.")
+        if (
+            not item
+            or not item.get("file_path")
+            or not open_file(item["file_path"], expected_dir=item.get("output_dir"))
+        ):
+            raise HTTPException(status_code=404, detail="Fichier introuvable ou type non autorisé.")
         return {"ok": True}
 
-    @app.post("/api/downloads/{dl_id}/reveal", dependencies=[Depends(require_auth)])
+    @app.post("/api/downloads/{dl_id}/reveal", dependencies=[Depends(require_ui_auth)])
     def reveal_downloaded(dl_id: str) -> dict[str, Any]:
         item = storage.get_download(dl_id)
         if not item:
@@ -566,18 +632,19 @@ def create_app(
         return {"ok": True}
 
     # --- Privacy ---
-    @app.post("/api/privacy/discreet", dependencies=[Depends(require_auth)])
+    @app.post("/api/privacy/discreet", dependencies=[Depends(require_ui_auth)])
     async def toggle_discreet(req: DiscreetToggleRequest) -> dict[str, Any]:
         updated = storage.update_settings({"discreet_mode": bool(req.enabled)})
         await ws_hub.broadcast_ui("settings_updated", {"settings": updated})
         return {"settings": updated}
 
-    @app.post("/api/privacy/purge", dependencies=[Depends(require_auth)])
+    @app.post("/api/privacy/purge", dependencies=[Depends(require_ui_auth)])
     async def purge_all() -> dict[str, Any]:
+        cancelled = manager.cancel_all_active()
         removed = storage.purge_history()
-        await ws_hub.broadcast_ui("purged", {"removed": removed})
+        await ws_hub.broadcast_ui("purged", {"removed": removed, "cancelled": cancelled})
         await ws_hub.broadcast_ui("downloads_updated", {"items": []})
-        return {"ok": True, "removed": removed}
+        return {"ok": True, "removed": removed, "cancelled": cancelled}
 
     # --- Presets CRUD ---
     def _sync_default_fields(preset: dict[str, Any]) -> dict[str, Any]:
@@ -589,7 +656,7 @@ def create_app(
             "default_embed_metadata": bool(preset.get("embed_metadata", False)),
         }
 
-    @app.get("/api/presets", dependencies=[Depends(require_auth)])
+    @app.get("/api/presets", dependencies=[Depends(require_ui_auth)])
     def get_presets() -> dict[str, Any]:
         settings = storage.get_settings()
         return {
@@ -597,7 +664,7 @@ def create_app(
             "default_preset": get_default_preset(settings),
         }
 
-    @app.post("/api/presets", dependencies=[Depends(require_auth)])
+    @app.post("/api/presets", dependencies=[Depends(require_ui_auth)])
     async def create_preset(req: PresetPayload) -> dict[str, Any]:
         try:
             preset = validate_custom_preset(req.model_dump())
@@ -611,7 +678,7 @@ def create_app(
         await ws_hub.broadcast_ui("presets_updated", {"presets": presets, "default_preset": get_default_preset(updated)})
         return {"preset": preset, "presets": presets, "default_preset": get_default_preset(updated)}
 
-    @app.put("/api/presets/{preset_id}", dependencies=[Depends(require_auth)])
+    @app.put("/api/presets/{preset_id}", dependencies=[Depends(require_ui_auth)])
     async def update_preset(preset_id: str, req: PresetPayload) -> dict[str, Any]:
         if is_builtin_preset(preset_id):
             raise HTTPException(status_code=400, detail="Les préréglages intégrés ne peuvent pas être modifiés.")
@@ -634,7 +701,7 @@ def create_app(
         await ws_hub.broadcast_ui("presets_updated", {"presets": presets, "default_preset": get_default_preset(updated_settings)})
         return {"preset": updated_preset, "presets": presets, "default_preset": get_default_preset(updated_settings)}
 
-    @app.delete("/api/presets/{preset_id}", dependencies=[Depends(require_auth)])
+    @app.delete("/api/presets/{preset_id}", dependencies=[Depends(require_ui_auth)])
     async def delete_preset(preset_id: str) -> dict[str, Any]:
         if is_builtin_preset(preset_id):
             raise HTTPException(status_code=400, detail="Les préréglages intégrés ne peuvent pas être supprimés.")
@@ -653,7 +720,7 @@ def create_app(
         await ws_hub.broadcast_ui("presets_updated", {"presets": presets, "default_preset": get_default_preset(updated_settings)})
         return {"ok": True, "presets": presets, "default_preset": get_default_preset(updated_settings)}
 
-    @app.post("/api/presets/{preset_id}/default", dependencies=[Depends(require_auth)])
+    @app.post("/api/presets/{preset_id}/default", dependencies=[Depends(require_ui_auth)])
     async def set_default_preset(preset_id: str) -> dict[str, Any]:
         settings = storage.get_settings()
         preset = get_preset_by_id(settings, preset_id)
@@ -666,7 +733,7 @@ def create_app(
         return {"settings": updated_settings, "presets": presets, "default_preset": get_default_preset(updated_settings)}
 
     # --- Settings & Maintenance ---
-    @app.get("/api/settings", dependencies=[Depends(require_auth)])
+    @app.get("/api/settings", dependencies=[Depends(require_ui_auth)])
     def get_settings() -> dict[str, Any]:
         return {
             "settings": storage.get_settings(),
@@ -674,12 +741,16 @@ def create_app(
             "ytdlp_version": get_ytdlp_version(),
         }
 
-    @app.put("/api/settings", dependencies=[Depends(require_auth)])
+    @app.put("/api/settings", dependencies=[Depends(require_ui_auth)])
     async def update_settings(req: SettingsUpdate) -> dict[str, Any]:
         payload = {k: v for k, v in req.model_dump().items() if v is not None}
         if "download_dir" in payload:
             try:
-                Path(payload["download_dir"]).expanduser().mkdir(parents=True, exist_ok=True)
+                safe_dir = assert_allowed_browse_or_output_path(payload["download_dir"], for_write=True)
+                safe_dir.mkdir(parents=True, exist_ok=True)
+                payload["download_dir"] = str(safe_dir)
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Dossier invalide : {exc}")
         if "rate_limit_mbps" in payload:
@@ -694,7 +765,7 @@ def create_app(
         await ws_hub.broadcast_ui("settings_updated", {"settings": updated})
         return {"settings": updated}
 
-    @app.post("/api/open-folder", dependencies=[Depends(require_auth)])
+    @app.post("/api/open-folder", dependencies=[Depends(require_ui_auth)])
     def open_output_folder() -> dict[str, Any]:
         folder = storage.get_settings()["download_dir"]
         Path(folder).mkdir(parents=True, exist_ok=True)
@@ -702,26 +773,26 @@ def create_app(
             os.startfile(folder)  # type: ignore[attr-defined]
         return {"ok": True, "path": folder}
 
-    @app.post("/api/open-extension-folder", dependencies=[Depends(require_auth)])
+    @app.post("/api/open-extension-folder", dependencies=[Depends(require_ui_auth)])
     def open_extension_folder() -> dict[str, Any]:
         if EXTENSION_DIR.exists() and os.name == "nt":
             os.startfile(str(EXTENSION_DIR))  # type: ignore[attr-defined]
         return {"ok": True, "path": str(EXTENSION_DIR)}
 
-    @app.post("/api/ytdlp/check", dependencies=[Depends(require_auth)])
+    @app.post("/api/ytdlp/check", dependencies=[Depends(require_ui_auth)])
     async def ytdlp_check() -> dict[str, Any]:
         return await asyncio.to_thread(check_ytdlp_update)
 
-    @app.post("/api/ytdlp/update", dependencies=[Depends(require_auth)])
+    @app.post("/api/ytdlp/update", dependencies=[Depends(require_ui_auth)])
     async def ytdlp_update() -> dict[str, Any]:
         return await asyncio.to_thread(update_ytdlp)
 
     # --- Dark-themed local folder browser ---
-    @app.get("/api/fs/roots", dependencies=[Depends(require_auth)])
+    @app.get("/api/fs/roots", dependencies=[Depends(require_ui_auth)])
     def fs_roots() -> dict[str, Any]:
         return list_roots(storage.get_settings().get("download_dir"))
 
-    @app.get("/api/fs/list", dependencies=[Depends(require_auth)])
+    @app.get("/api/fs/list", dependencies=[Depends(require_ui_auth)])
     def fs_list(path: str | None = None) -> dict[str, Any]:
         try:
             return list_directory(path)
@@ -730,22 +801,42 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
-    @app.post("/api/fs/mkdir", dependencies=[Depends(require_auth)])
+    @app.post("/api/fs/mkdir", dependencies=[Depends(require_ui_auth)])
     def fs_mkdir(req: MkdirRequest) -> dict[str, Any]:
         try:
             return create_subdirectory(req.parent_path, req.name)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except OSError as exc:
             raise HTTPException(status_code=400, detail=f"Impossible de créer le dossier : {exc}")
 
     # --- WebSockets ---
+    _ALLOWED_UI_ORIGINS = {"http://127.0.0.1:47891", "http://localhost:47891"}
+
     @app.websocket("/ws/ui")
     async def ws_ui(ws: WebSocket) -> None:
-        ui_key = ws.query_params.get("ui_key") or ws.headers.get("X-WebAspi-UI-Key")
-        if not security.verify_ui_key(ui_key):
-            await ws.close(code=4003, reason="Invalid UI session key")
+        # Never accept UI secret in URL query string (WA-06)
+        if "ui_key" in ws.query_params:
+            await ws.close(code=4003, reason="UI key in URL forbidden")
             return
+
+        origin = (ws.headers.get("origin") or "").strip().lower().rstrip("/")
+        if origin and origin not in _ALLOWED_UI_ORIGINS:
+            await ws.close(code=4003, reason="Untrusted Origin")
+            return
+
+        ui_key_hdr = ws.headers.get("X-WebAspi-UI-Key")
+        session_cookie = ws.cookies.get(UI_SESSION_COOKIE)
+        authed_header = bool(ui_key_hdr and security.verify_ui_key(ui_key_hdr))
+        authed_cookie = bool(origin in _ALLOWED_UI_ORIGINS and session_cookie and security.verify_ui_cookie(session_cookie))
+
+        if not (authed_header or authed_cookie):
+            security.record_auth_failure()
+            await ws.close(code=4003, reason="Invalid UI session")
+            return
+
         await ws.accept()
         await ws_hub.register_ui(ws)
         try:
@@ -767,24 +858,92 @@ def create_app(
 
     @app.websocket("/ws/extension")
     async def ws_extension(ws: WebSocket) -> None:
+        import secrets as _secrets
+
+        origin = (ws.headers.get("origin") or "").strip().lower()
+        if origin and not origin.startswith(("chrome-extension://", "moz-extension://")):
+            await ws.close(code=4003, reason="Untrusted extension origin")
+            return
+
         await ws.accept()
+        # Step 1: Receive client hello with nonce (no secret sent over loopback!)
         try:
-            auth_msg = await asyncio.wait_for(ws.receive_json(), timeout=5.0)
+            hello_msg = await asyncio.wait_for(ws.receive_json(), timeout=5.0)
         except Exception:
-            await ws.close(code=4003, reason="Authentication timeout")
+            await ws.close(code=4003, reason="Handshake timeout")
             return
 
-        if not isinstance(auth_msg, dict) or auth_msg.get("type") != "auth":
-            await ws.close(code=4003, reason="Authentication required")
+        if not isinstance(hello_msg, dict) or hello_msg.get("type") != "hello":
+            await ws.send_json({"type": "auth_error", "error": "Authentification mutuelle requise (mets à jour l'extension v1.0.2)."})
+            await ws.close(code=4003, reason="Mutual HMAC handshake required")
             return
 
-        if not security.verify_extension_token(auth_msg.get("token")):
-            await ws.send_json({"type": "auth_error", "error": "Jeton invalide."})
-            await ws.close(code=4003, reason="Invalid pairing token")
+        client_nonce = str(hello_msg.get("client_nonce") or "").strip()
+        if not is_valid_nonce(client_nonce):
+            await ws.send_json({"type": "auth_error", "error": "Nonce client invalide."})
+            await ws.close(code=4003, reason="Invalid client nonce")
             return
 
-        await ws.send_json({"type": "auth_ok", "version": APP_VERSION})
-        await ws_hub.register_extension(ws, info=auth_msg.get("info") or {})
+        # Step 2: Send server challenge + HMAC proof proving possession of pairing token
+        server_nonce = _secrets.token_urlsafe(32)
+        server_proof = security.compute_server_proof(client_nonce, server_nonce)
+        await ws.send_json(
+            {
+                "type": "challenge",
+                "server_nonce": server_nonce,
+                "server_proof": server_proof,
+            }
+        )
+
+        # Step 3: Receive client HMAC proof + profile info
+        try:
+            auth_resp = await asyncio.wait_for(ws.receive_json(), timeout=5.0)
+        except Exception:
+            await ws.close(code=4003, reason="Challenge response timeout")
+            return
+
+        if not isinstance(auth_resp, dict) or auth_resp.get("type") != "auth_response":
+            await ws.close(code=4003, reason="Invalid auth response")
+            return
+
+        info = auth_resp.get("info") if isinstance(auth_resp.get("info"), dict) else {}
+        client_id = str(info.get("client_id") or "").strip()
+        if not client_id or not CLIENT_ID_RE.match(client_id):
+            await ws.send_json({"type": "auth_error", "error": "Identifiant de profil invalide."})
+            await ws.close(code=4003, reason="Invalid client_id")
+            return
+
+        client_proof = auth_resp.get("client_proof")
+        if not security.verify_client_proof(client_nonce, server_nonce, client_id, client_proof):
+            security.record_auth_failure()
+            await ws.send_json({"type": "auth_error", "error": "Preuve d'authentification invalide."})
+            await ws.close(code=4003, reason="Invalid client HMAC proof")
+            return
+
+        reconnect_token = auth_resp.get("reconnect_token")
+        try:
+            registered_cid, new_reconnect_token = await ws_hub.register_extension(
+                ws,
+                info=info,
+                reconnect_token=reconnect_token if isinstance(reconnect_token, str) else None,
+            )
+        except DuplicateClientIdError as exc:
+            await ws.send_json({"type": "auth_error", "error": str(exc)})
+            await ws.close(code=4009, reason="Duplicate client_id")
+            return
+        except ValueError as exc:
+            await ws.send_json({"type": "auth_error", "error": str(exc)})
+            await ws.close(code=4003, reason="Invalid profile info")
+            return
+
+        await ws.send_json(
+            {
+                "type": "auth_ok",
+                "version": APP_VERSION,
+                "client_id": registered_cid,
+                "reconnect_token": new_reconnect_token,
+            }
+        )
 
         try:
             while True:

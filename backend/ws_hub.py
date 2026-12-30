@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import re
+import secrets
 import time
 import uuid
 from typing import Any
 
 from fastapi import WebSocket
+
+CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 
 class ExtensionNotConnectedError(RuntimeError):
@@ -17,11 +22,15 @@ class ExtensionRpcError(RuntimeError):
     """Raised when a browser extension returns an error payload for an RPC call."""
 
 
+class DuplicateClientIdError(RuntimeError):
+    """Raised when a second socket tries to hijack an active client_id without its reconnect token."""
+
+
 class WebSocketHub:
     def __init__(self) -> None:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._ui_clients: set[WebSocket] = set()
-        # client_id -> {client_id, ws, browser, profile_name, version, connected_at, last_focused_at, slot_number}
+        # client_id -> {client_id, ws, browser, profile_name, version, connected_at, last_focused_at, slot_number, reconnect_token}
         self._extensions: dict[str, dict[str, Any]] = {}
         self._ws_to_client_id: dict[WebSocket, str] = {}
         self._slot_counter: int = 0
@@ -117,40 +126,61 @@ class WebSocketHub:
         except Exception:
             pass
 
-    # --- Extension WebSockets (multi-profile) ---
-    async def register_extension(self, ws: WebSocket, info: dict[str, Any] | None = None) -> str:
+    # --- Extension WebSockets (multi-profile with anti-hijack protection) ---
+    async def register_extension(
+        self,
+        ws: WebSocket,
+        info: dict[str, Any] | None = None,
+        reconnect_token: str | None = None,
+    ) -> tuple[str, str]:
         self._loop = asyncio.get_running_loop()
         raw = info or {}
-        client_id = str(raw.get("client_id") or "").strip() or f"client_{uuid.uuid4().hex[:8]}"
-        now = time.time()
+        raw_cid = str(raw.get("client_id") or "").strip()
+        if raw_cid:
+            if not CLIENT_ID_RE.match(raw_cid):
+                raise ValueError("Identifiant de profil (client_id) invalide.")
+            client_id = raw_cid
+        else:
+            client_id = f"client_{uuid.uuid4().hex[:12]}"
 
+        now = time.time()
         old_entry = self._extensions.get(client_id)
         if old_entry:
-            slot_number = int(old_entry.get("slot_number", 1))
             old_ws = old_entry.get("ws")
             if old_ws and old_ws is not ws:
+                expected_rt = str(old_entry.get("reconnect_token") or "")
+                provided_rt = str(reconnect_token or "").strip()
+                if not expected_rt or not provided_rt or not hmac.compare_digest(
+                    provided_rt.encode("utf-8"), expected_rt.encode("utf-8")
+                ):
+                    raise DuplicateClientIdError(
+                        "Ce profil navigateur est déjà connecté (jeton de reconnexion requis)."
+                    )
                 self._ws_to_client_id.pop(old_ws, None)
                 try:
-                    await old_ws.close(code=1000, reason="Replaced by reconnection of same profile")
+                    await old_ws.close(code=1000, reason="Replaced by authenticated reconnection")
                 except Exception:
                     pass
+            slot_number = int(old_entry.get("slot_number", 1))
         else:
             self._slot_counter += 1
             slot_number = self._slot_counter
 
+        new_reconnect_token = secrets.token_urlsafe(32)
         self._extensions[client_id] = {
             "client_id": client_id,
             "ws": ws,
-            "browser": str(raw.get("browser") or "Chrome").strip() or "Chrome",
+            "browser": (str(raw.get("browser") or "Chrome").strip() or "Chrome")[:24],
             "profile_name": str(raw.get("profile_name") or "").strip()[:60],
-            "version": str(raw.get("version") or "").strip(),
+            "version": str(raw.get("version") or "").strip()[:24],
             "connected_at": now,
             "last_focused_at": now,
             "slot_number": slot_number,
+            "reconnect_token": new_reconnect_token,
         }
         self._ws_to_client_id[ws] = client_id
         await self.broadcast_ui("extension_status", self.get_extension_status())
-        return client_id
+        return client_id, new_reconnect_token
 
     async def unregister_extension(self, ws: WebSocket) -> str | None:
         client_id = self._ws_to_client_id.pop(ws, None)
@@ -158,7 +188,6 @@ class WebSocketHub:
             return None
         entry = self._extensions.get(client_id)
         if not entry or entry.get("ws") is not ws:
-            # Already replaced by a newer socket for the same client_id
             return None
 
         self._extensions.pop(client_id, None)
@@ -171,14 +200,48 @@ class WebSocketHub:
         await self.broadcast_ui("extension_status", self.get_extension_status())
         return client_id
 
+    async def close_all_extensions(
+        self,
+        code: int = 4003,
+        reason: str = "Pairing token rotated",
+    ) -> list[str]:
+        """Immediately disconnect and revoke every active extension WebSocket (used on token rotation)."""
+        entries = list(self._extensions.items())
+        self._extensions.clear()
+        self._ws_to_client_id.clear()
+        revoked_ids: list[str] = []
+
+        for req_id, (_, fut) in list(self._pending.items()):
+            if not fut.done():
+                fut.set_exception(ExtensionNotConnectedError("Jeton d'appairage révoqué."))
+            self._pending.pop(req_id, None)
+
+        for cid, entry in entries:
+            revoked_ids.append(cid)
+            sock = entry.get("ws")
+            if sock is not None:
+                try:
+                    await sock.close(code=code, reason=reason)
+                except Exception:
+                    pass
+
+        await self.broadcast_ui("extension_status", self.get_extension_status())
+        return revoked_ids
+
     async def handle_extension_message(self, ws: WebSocket, data: dict[str, Any]) -> None:
         client_id = self._ws_to_client_id.get(ws)
+        if not client_id or client_id not in self._extensions:
+            return
         msg_type = data.get("type")
 
         if msg_type == "rpc_response":
             req_id = data.get("req_id")
-            pending = self._pending.pop(req_id, None) if req_id else None
-            if pending:
+            if not req_id or not isinstance(req_id, str):
+                return
+            pending = self._pending.get(req_id)
+            # Strictly bind each RPC response to the exact target client_id (WA-04)
+            if pending and pending[0] == client_id:
+                self._pending.pop(req_id, None)
                 _, fut = pending
                 if not fut.done():
                     if data.get("ok"):
@@ -188,32 +251,29 @@ class WebSocketHub:
                             ExtensionRpcError(str(data.get("error") or "Erreur RPC extension."))
                         )
         elif msg_type == "profile_focused":
-            if client_id and client_id in self._extensions:
-                self._extensions[client_id]["last_focused_at"] = time.time()
+            self._extensions[client_id]["last_focused_at"] = time.time()
         elif msg_type == "update_info":
-            if client_id and client_id in self._extensions:
-                info = data.get("info") or {}
+            info = data.get("info") or {}
+            if isinstance(info, dict):
                 if "profile_name" in info:
                     self._extensions[client_id]["profile_name"] = str(info.get("profile_name") or "").strip()[:60]
                 if "browser" in info and info.get("browser"):
-                    self._extensions[client_id]["browser"] = str(info["browser"]).strip()
+                    self._extensions[client_id]["browser"] = str(info["browser"]).strip()[:24]
                 await self.broadcast_ui("extension_status", self.get_extension_status())
         elif msg_type == "tabs_changed":
             payload = dict(data.get("payload") or {})
-            if client_id:
-                payload.setdefault("client_id", client_id)
-                if "requestCaptureTabId" in payload:
-                    payload.setdefault("requestCaptureClientId", client_id)
+            payload["client_id"] = client_id
+            if "requestCaptureTabId" in payload:
+                payload["requestCaptureClientId"] = client_id
             await self.broadcast_ui("tabs_changed", payload)
         elif msg_type == "context_menu_action":
             payload = dict(data.get("payload") or {})
-            if client_id:
-                payload.setdefault("client_id", client_id)
+            payload["client_id"] = client_id
             handler = self._context_menu_handler
             if handler is not None:
                 async def _dispatch_ctx() -> None:
                     try:
-                        await handler(client_id or str(payload.get("client_id") or "default"), payload)
+                        await handler(client_id, payload)
                     except Exception:
                         pass
                 asyncio.create_task(_dispatch_ctx())

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "WebAspi"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 API_HOST = "127.0.0.1"
 API_PORT = 47891
 API_BASE_URL = f"http://{API_HOST}:{API_PORT}"

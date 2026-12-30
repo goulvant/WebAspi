@@ -12,12 +12,13 @@ from backend.downloader import DownloadManager, parse_timestamp_seconds, validat
 from backend.ephemeral import EphemeralMemoryStore
 from backend.presets import BUILTIN_PRESETS, DEFAULT_PRESET_ID, get_default_preset
 from backend.server import create_app
+from tests.conftest import TEST_BASE_URL
 from backend.storage import SCHEMA_VERSION, Storage
 
 
 def test_builtin_presets_and_crud_lifecycle(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "p.db", token_path=tmp_path / "tok.txt")
-    with TestClient(app) as client:
+    with TestClient(app, base_url=TEST_BASE_URL) as client:
         headers = {"X-WebAspi-UI-Key": app.state.security.ui_session_key}
 
         # 5 built-in presets present by default

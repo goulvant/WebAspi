@@ -83,9 +83,11 @@ def test_download_and_extract_pure_wheel_rejects_bad_sha256(tmp_path: Path, monk
     )
     wheel_bytes = source_wheel.read_bytes()
 
-    def fake_get(url, stream=False, timeout=15):
+    def fake_get(self, url, stream=False, timeout=15, allow_redirects=False):
         resp = MagicMock()
         resp.raise_for_status = MagicMock()
+        resp.is_redirect = False
+        resp.status_code = 200
         if url.endswith("/json"):
             resp.json.return_value = {
                 "info": {"version": "2099.01.01"},
@@ -104,7 +106,7 @@ def test_download_and_extract_pure_wheel_rejects_bad_sha256(tmp_path: Path, monk
         resp.iter_content.return_value = [wheel_bytes]
         return resp
 
-    monkeypatch.setattr(updater.requests, "get", fake_get)
+    monkeypatch.setattr(updater.requests.Session, "get", fake_get)
     overrides = tmp_path / "overrides"
     with pytest.raises(ValueError, match="SHA-256"):
         updater._download_and_extract_pure_wheel("yt-dlp", "yt_dlp", overrides)
@@ -122,9 +124,11 @@ def test_download_and_extract_pure_wheel_atomic_swap(tmp_path: Path, monkeypatch
     )
     wheel_bytes = source_wheel.read_bytes()
 
-    def fake_get(url, stream=False, timeout=15):
+    def fake_get(self, url, stream=False, timeout=15, allow_redirects=False):
         resp = MagicMock()
         resp.raise_for_status = MagicMock()
+        resp.is_redirect = False
+        resp.status_code = 200
         if url.endswith("/json"):
             resp.json.return_value = {
                 "info": {"version": "2099.01.02"},
@@ -143,14 +147,15 @@ def test_download_and_extract_pure_wheel_atomic_swap(tmp_path: Path, monkeypatch
         resp.iter_content.return_value = [wheel_bytes]
         return resp
 
-    monkeypatch.setattr(updater.requests, "get", fake_get)
+    monkeypatch.setattr(updater.requests.Session, "get", fake_get)
     overrides = tmp_path / "overrides"
     old_pkg = overrides / "yt_dlp"
     old_pkg.mkdir(parents=True)
     (old_pkg / "__init__.py").write_text("OLD = True\n", encoding="utf-8")
 
-    version, target = updater._download_and_extract_pure_wheel("yt-dlp", "yt_dlp", overrides)
+    version, target, changed = updater._download_and_extract_pure_wheel("yt-dlp", "yt_dlp", overrides)
     assert version == "2099.01.02"
+    assert changed is True
     assert target == old_pkg
     assert "NEW = True" in (target / "__init__.py").read_text(encoding="utf-8")
     assert not (overrides / "._old_yt_dlp").exists()
