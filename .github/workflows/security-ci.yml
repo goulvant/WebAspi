@@ -42,12 +42,7 @@ jobs:
 
       - name: Hygiene check (no personal paths or emails)
         shell: pwsh
-        run: |
-          $hits = git grep -n -i -E "[A-Za-z]:\\\\Users\\\\[^\\\\]+\\\\|@orange\\.fr" -- suivi.md README.md installer/GUIDE_INSTALLATION.txt
-          if ($hits) {
-            Write-Error "Données personnelles détectées dans le dépôt :`n$hits"
-            exit 1
-          }
+        run: python -c "import sys; sys.path.insert(0, '.'); from scripts.pre_release_audit import check_hygiene_no_personal_refs; errs = check_hygiene_no_personal_refs(); print('\n'.join(errs)); sys.exit(1 if errs else 0)"
 
       - name: SAST scan (Bandit)
         shell: pwsh
